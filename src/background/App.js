@@ -10,7 +10,9 @@ import {
   getActiveDateString,
   getSyncPath,
   sanitizeRepoFilePath,
-  sanitizePlatformUrl
+  sanitizePlatformUrl,
+  findDestinationPathConflict,
+  disambiguateRepoFilePath
 } from '../utils/path.js';
 
 const log = Logger.prototype.child ? new Logger().child('App') : new Logger('App');
@@ -58,7 +60,7 @@ function validateSubmissionPayload(raw) {
   if (!slug || slug.length > 160 || !/^[a-zA-Z0-9-_]+$/.test(slug)) return null;
 
   const language = typeof raw.language === 'string' ? raw.language.trim() : '';
-  if (!language || language.length > 60 || !/^[a-zA-Z0-9+#._-]+$/.test(language)) return null;
+  if (!language || language.length > 60 || !/^[a-zA-Z0-9+#._ -]+$/.test(language)) return null;
 
   const code = typeof raw.code === 'string' ? raw.code : '';
   if (!code.trim() || code.length > 1_000_000) return null;
@@ -248,6 +250,14 @@ async function runMigrations() {
 // ─── Synchronous Listeners Registration ──────────────────────────────────────
 
 export function registerListeners() {
+  // 0. Network Online Listener (resumes deferred queue when service worker is active)
+  if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
+    self.addEventListener('online', () => {
+      log.info('Network connection restored. Resuming sync queue.');
+      QueueService.processQueue().catch(err => log.error('Failed to process queue on online event:', err));
+    });
+  }
+
   // 1. Storage Change Listener
   chrome.storage.onChanged.addListener(async (changes, areaName) => {
     if (areaName === 'local' && changes.enabledPlatforms) {
@@ -310,10 +320,17 @@ export function registerListeners() {
       StorageService.get(['githubEnabled', 'syncMode']).then(res => {
         sendResponse({
           githubEnabled: res.githubEnabled || false,
-          syncMode: 'manual'
+          syncMode: res.syncMode === 'auto' ? 'auto' : 'manual'
         });
       });
       return true; // async reply
+    }
+
+    if (type === 'NETWORK_ONLINE') {
+      QueueService.processQueue()
+        .then(() => sendResponse({ success: true }))
+        .catch(err => sendResponse({ success: false, error: err.message }));
+      return true;
     }
 
     if (type === 'GET_REPO_INFO') {
@@ -385,15 +402,52 @@ export function registerListeners() {
       return true;
     }
 
+    if (type === 'RETRY_FAILED_QUEUE') {
+      if (!fromExtensionPage) {
+        sendResponse({ success: false, error: 'Unauthorized sender' });
+        return false;
+      }
+      QueueService.retryFailedItems()
+        .then((retriedCount) => sendResponse({ success: true, retriedCount }))
+        .catch(err => sendResponse({ success: false, error: err.message }));
+      return true;
+    }
+
     if (type === 'GET_SYNC_PATH') {
       const p = request.data;
       if (!p || typeof p !== 'object' || typeof p.platform !== 'string' || typeof p.title !== 'string') {
         sendResponse('');
         return false;
       }
-      const syncPath = getSyncPath(p.platform, p.difficulty || 'Medium', p.title, p.language || 'cpp');
+      const syncPath = getSyncPath(p.platform, p.difficulty || 'Medium', p.title, p.language || 'cpp', p.slug || '');
       sendResponse(syncPath);
       return false; // synchronous reply
+    }
+
+    if (type === 'CHECK_PATH_CONFLICT') {
+      const p = request.data;
+      if (!p || typeof p !== 'object' || typeof p.path !== 'string') {
+        sendResponse({ conflict: false });
+        return false;
+      }
+      const safePath = sanitizeRepoFilePath(p.path);
+      if (!safePath) {
+        sendResponse({ conflict: false });
+        return false;
+      }
+      StorageService.get('syncQueue').then(({ syncQueue = [] }) => {
+        const conflictItem = findDestinationPathConflict(syncQueue, safePath, p.id || '');
+        if (conflictItem) {
+          sendResponse({
+            conflict: true,
+            conflictingTitle: conflictItem.payload?.title || conflictItem.id,
+            suggestedPath: disambiguateRepoFilePath(safePath, p.slug || '')
+          });
+        } else {
+          sendResponse({ conflict: false });
+        }
+      }).catch(() => sendResponse({ conflict: false }));
+      return true;
     }
 
     if (type === 'COMMIT_SUBMISSION') {
@@ -404,6 +458,21 @@ export function registerListeners() {
       }
       (async () => {
         try {
+          // Best-effort refresh of real platform stats so README stays accurate
+          const platformId = validated.platform.toLowerCase();
+          const platformService = platforms[platformId];
+          if (platformService && typeof platformService.fetchUserStats === 'function') {
+            try {
+              const cfg = await StorageService.get([`${platformService.storagePrefix}_username`]);
+              const username = cfg[`${platformService.storagePrefix}_username`];
+              if (username || platformId === 'leetcode') {
+                await platformService.fetchUserStats(username);
+              }
+            } catch (statsErr) {
+              log.warn(`Non-blocking stats refresh failed for ${platformId}:`, statsErr);
+            }
+          }
+
           await QueueService.enqueue(validated);
           await QueueService.processQueue();
 
@@ -449,46 +518,55 @@ export function registerListeners() {
       const solvedKey = `${platformId}_solvedStats`;
       const dailyQuestionKey = `${platformId}_dailyQuestion`;
 
-      StorageService.get([completedKey, solvedSlugsKey, solvedKey, dailyQuestionKey]).then(async (data) => {
-        const completedDates = data[completedKey] || [];
-        const solvedSlugs = data[solvedSlugsKey] || [];
-        const solvedStats = data[solvedKey] || { total: 0, easy: 0, medium: 0, hard: 0 };
+      StorageService.updateMany(
+        [completedKey, solvedSlugsKey, solvedKey, dailyQuestionKey],
+        (data) => {
+          const completedDates = Array.isArray(data[completedKey]) ? [...data[completedKey]] : [];
+          const solvedSlugs = Array.isArray(data[solvedSlugsKey]) ? [...data[solvedSlugsKey]] : [];
+          const solvedStats = data[solvedKey]
+            ? { ...data[solvedKey] }
+            : { total: 0, easy: 0, medium: 0, hard: 0 };
 
-        const todayPotd = data[dailyQuestionKey];
-        const shouldMarkCompleted = Boolean(
-          todayPotd &&
-          todayPotd.date === todayStr &&
-          todayPotd.titleSlug &&
-          todayPotd.titleSlug === solvedProblem.slug
-        );
+          const todayPotd = data[dailyQuestionKey];
+          const shouldMarkCompleted = Boolean(
+            todayPotd &&
+            todayPotd.date === todayStr &&
+            todayPotd.titleSlug &&
+            todayPotd.titleSlug === solvedProblem.slug
+          );
 
-        if (shouldMarkCompleted && !completedDates.includes(todayStr)) {
-          completedDates.push(todayStr);
+          if (shouldMarkCompleted && !completedDates.includes(todayStr)) {
+            completedDates.push(todayStr);
+          }
+
+          if (platformId !== 'leetcode' && !solvedSlugs.includes(solvedProblem.slug)) {
+            solvedSlugs.push(solvedProblem.slug);
+
+            const diff = (solvedProblem.difficulty || 'medium').toLowerCase().trim();
+            let category = 'easy';
+            if (diff === 'medium') category = 'medium';
+            else if (diff === 'hard') category = 'hard';
+            else if (diff === 'basic' || diff === 'school') category = 'basic';
+
+            solvedStats[category] = (solvedStats[category] || 0) + 1;
+            solvedStats.total = (solvedStats.total || 0) + 1;
+            solvedStats.lastUpdated = Date.now();
+          }
+
+          const updates = { [completedKey]: completedDates };
+          if (platformId !== 'leetcode') {
+            updates[solvedSlugsKey] = solvedSlugs;
+            updates[solvedKey] = solvedStats;
+          }
+
+          return updates;
         }
-
-        if (platformId !== 'leetcode' && !solvedSlugs.includes(solvedProblem.slug)) {
-          solvedSlugs.push(solvedProblem.slug);
-          
-          const diff = (solvedProblem.difficulty || 'medium').toLowerCase().trim();
-          let category = 'easy';
-          if (diff === 'medium') category = 'medium';
-          else if (diff === 'hard') category = 'hard';
-          else if (diff === 'basic' || diff === 'school') category = 'basic';
-
-          solvedStats[category] = (solvedStats[category] || 0) + 1;
-          solvedStats.total = (solvedStats.total || 0) + 1;
-          solvedStats.lastUpdated = Date.now();
-        }
-
-        const updates = { [completedKey]: completedDates };
-        if (platformId !== 'leetcode') {
-          updates[solvedSlugsKey] = solvedSlugs;
-          updates[solvedKey] = solvedStats;
-        }
-
-        await StorageService.set(updates);
-        sendResponse({ success: true });
-      });
+      )
+        .then(() => sendResponse({ success: true }))
+        .catch(err => {
+          log.error('Failed to register local solve:', err);
+          sendResponse({ success: false, error: err.message });
+        });
       return true;
     }
 

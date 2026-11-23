@@ -10,60 +10,25 @@ describe('SyncService README update tests', () => {
     vi.clearAllMocks();
   });
 
-  const completedItems = [
-    {
-      id: 'leetcode-two-sum-cpp',
-      status: 'completed',
-      payload: {
-        platform: 'leetcode',
-        difficulty: 'Easy',
-        title: '1. Two Sum',
-        slug: 'two-sum',
-        language: 'cpp',
-        url: 'https://leetcode.com/problems/two-sum/',
-        solvedAt: Date.now()
-      }
+  const platformStats = {
+    leetcode: {
+      username: 'shubh_lc',
+      total: 150,
+      easy: 60,
+      medium: 75,
+      hard: 15,
+      ranking: 123456
     },
-    {
-      id: 'leetcode-add-two-numbers-java',
-      status: 'completed',
-      payload: {
-        platform: 'leetcode',
-        difficulty: 'Medium',
-        title: '2. Add Two Numbers',
-        slug: 'add-two-numbers',
-        language: 'java',
-        url: 'https://leetcode.com/problems/add-two-numbers/',
-        solvedAt: Date.now()
-      }
-    },
-    {
-      id: 'gfg-find-duplicates-python3',
-      status: 'completed',
-      payload: {
-        platform: 'gfg',
-        difficulty: 'Easy',
-        title: 'Find Duplicates',
-        slug: 'find-duplicates',
-        language: 'python3',
-        url: 'https://practice.geeksforgeeks.org/problems/find-duplicates/',
-        solvedAt: Date.now()
-      }
-    },
-    {
-      id: 'gfg-school-problem-cpp',
-      status: 'completed',
-      payload: {
-        platform: 'gfg',
-        difficulty: 'School',
-        title: 'School Problem',
-        slug: 'school-problem',
-        language: 'cpp',
-        url: 'https://practice.geeksforgeeks.org/problems/school-problem/',
-        solvedAt: Date.now()
-      }
+    gfg: {
+      username: 'shubh_gfg',
+      total: 80,
+      easy: 30,
+      medium: 35,
+      hard: 5,
+      basic: 10,
+      score: 245
     }
-  ];
+  };
 
   const config = {
     githubToken: 'mock_token',
@@ -71,19 +36,37 @@ describe('SyncService README update tests', () => {
     githubBranch: 'main'
   };
 
-  it('should correctly generate portfolio markdown', () => {
+  it('should correctly generate clean stats markdown from real dashboard stats', () => {
     // @ts-ignore
-    const md = SyncService._generatePortfolioMarkdown(completedItems);
+    const md = SyncService._generatePortfolioMarkdown(platformStats);
 
     expect(md).toContain('<!-- COMMITDSA_START -->');
     expect(md).toContain('<!-- COMMITDSA_END -->');
-    expect(md).toContain('# DSA Portfolio');
-    expect(md).toContain('| LeetCode | 2 | 1 | 1 | 0 | - |');
-    expect(md).toContain('| GeeksforGeeks | 2 | 1 | 0 | 0 | 1 |');
-    expect(md).toContain('| **Total** | **4** | **2** | **1** | **0** | **1** |');
-    expect(md).toContain('[1. Two Sum](https://leetcode.com/problems/two-sum/)');
-    expect(md).toContain('[Find Duplicates](https://practice.geeksforgeeks.org/problems/find-duplicates/)');
-    expect(md).toContain('[Code](./LeetCode/Easy/1_TwoSum.cpp)');
+    expect(md).toContain('# DSA Progress');
+    expect(md).toContain('| [LeetCode](https://leetcode.com/u/shubh_lc/) | 150 | 60 | 75 | 15 | - | #123,456 |');
+    expect(md).toContain('| [GeeksforGeeks](https://www.geeksforgeeks.org/profile/shubh_gfg) | 80 | 30 | 35 | 5 | 10 | Score: 245 |');
+    expect(md).toContain('| **Total** | **230** | **90** | **110** | **20** | **10** | - |');
+    expect(md).not.toContain('## Solved Problems');
+  });
+
+  it('should omit Basic/School column and Total row when only LeetCode stats exist', () => {
+    // @ts-ignore
+    const md = SyncService._generatePortfolioMarkdown({
+      leetcode: platformStats.leetcode,
+      gfg: null
+    });
+
+    expect(md).toContain('| Platform | Total Solved | Easy | Medium | Hard | Rank / Score |');
+    expect(md).toContain('| [LeetCode](https://leetcode.com/u/shubh_lc/) | 150 | 60 | 75 | 15 | #123,456 |');
+    expect(md).not.toContain('Basic/School');
+    expect(md).not.toContain('**Total**');
+    expect(md).not.toContain('GeeksforGeeks');
+  });
+
+  it('should skip README update when no platform stats are available', async () => {
+    const success = await SyncService.updateReadme({ leetcode: null, gfg: null }, config);
+    expect(success).toBe(false);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('should fetch README, update it within markers, and PUT it back', async () => {
@@ -108,7 +91,7 @@ describe('SyncService README update tests', () => {
       json: async () => ({})
     });
 
-    const success = await SyncService.updateReadme(completedItems, config);
+    const success = await SyncService.updateReadme(platformStats, config);
     expect(success).toBe(true);
 
     expect(fetch).toHaveBeenCalledTimes(2);
@@ -142,7 +125,7 @@ describe('SyncService README update tests', () => {
     expect(updatedContent).toContain("Some custom footer here.");
     expect(updatedContent).toContain("<!-- COMMITDSA_START -->");
     expect(updatedContent).toContain("<!-- COMMITDSA_END -->");
-    expect(updatedContent).toContain("| LeetCode | 2 | 1 | 1 | 0 | - |");
+    expect(updatedContent).toContain("| [LeetCode](https://leetcode.com/u/shubh_lc/) | 150 | 60 | 75 | 15 | - | #123,456 |");
     expect(requestBody.sha).toBe('abc123sha');
     expect(requestBody.branch).toBe('main');
   });
@@ -164,7 +147,7 @@ describe('SyncService README update tests', () => {
       json: async () => ({})
     });
 
-    const success = await SyncService.updateReadme(completedItems, config);
+    const success = await SyncService.updateReadme(platformStats, config);
     expect(success).toBe(true);
 
     expect(fetch).toHaveBeenCalledTimes(2);
@@ -176,7 +159,7 @@ describe('SyncService README update tests', () => {
 
     expect(updatedContent).toContain("<!-- COMMITDSA_START -->");
     expect(updatedContent).toContain("<!-- COMMITDSA_END -->");
-    expect(updatedContent).toContain("| LeetCode | 2 | 1 | 1 | 0 | - |");
+    expect(updatedContent).toContain("| [LeetCode](https://leetcode.com/u/shubh_lc/) | 150 | 60 | 75 | 15 | - | #123,456 |");
     expect(requestBody.sha).toBeUndefined(); // No SHA since file was created
   });
 
@@ -192,7 +175,7 @@ describe('SyncService README update tests', () => {
       })
     });
 
-    const success = await SyncService.updateReadme(completedItems, config);
+    const success = await SyncService.updateReadme(platformStats, config);
     expect(success).toBe(false);
     expect(fetch).toHaveBeenCalledTimes(1);
   });
@@ -266,33 +249,27 @@ describe('SyncService README update tests', () => {
       )
     ).rejects.toThrow(/Invalid GitHub repository format/);
 
-    const readmeRes = await SyncService.updateReadme(completedItems, { ...config, githubRepo: 'owner/..' });
+    const readmeRes = await SyncService.updateReadme(platformStats, { ...config, githubRepo: 'owner/..' });
     expect(readmeRes).toBe(false);
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('should escape Markdown injection characters and strip untrusted URLs in portfolio README', () => {
-    const untrustedItems = [
-      {
-        id: 'leetcode-inject-cpp',
-        status: 'completed',
-        payload: {
-          platform: 'leetcode',
-          difficulty: 'Easy\n| injected',
-          title: '1. [Click](https://evil.com) | <img src=x>',
-          slug: 'inject',
-          language: 'cpp',
-          url: 'https://evil.com/phish)([x',
-          solvedAt: Date.now()
-        }
-      }
-    ];
+  it('should ignore unsafe usernames to prevent Markdown injection in README', () => {
     // @ts-ignore
-    const md = SyncService._generatePortfolioMarkdown(untrustedItems);
-    expect(md).not.toContain('https://evil.com/phish');
-    expect(md).toContain('\\[Click\\]');
-    expect(md).toContain('\\<img src=x\\>');
-    expect(md).toContain('Easy \\| injected');
+    const md = SyncService._generatePortfolioMarkdown({
+      leetcode: {
+        username: 'evil](https://evil.com) | <img src=x>',
+        total: 10,
+        easy: 5,
+        medium: 4,
+        hard: 1,
+        ranking: 500
+      },
+      gfg: null
+    });
+    expect(md).not.toContain('https://evil.com');
+    expect(md).not.toContain('<img');
+    expect(md).toContain('| LeetCode | 10 | 5 | 4 | 1 | #500 |');
   });
 
   it('should not corrupt README when END marker appears before START marker', async () => {
@@ -309,7 +286,7 @@ describe('SyncService README update tests', () => {
     // @ts-ignore
     fetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) });
 
-    const success = await SyncService.updateReadme(completedItems, config);
+    const success = await SyncService.updateReadme(platformStats, config);
     expect(success).toBe(true);
     // @ts-ignore
     const requestBody = JSON.parse(fetch.mock.calls[1][1].body);

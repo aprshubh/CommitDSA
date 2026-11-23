@@ -49,7 +49,7 @@ function normalizeAcceptedSubmission(rawProblem) {
   const lang = safeString(rawProblem.lang, 60);
   const code = typeof rawProblem.code === 'string' ? rawProblem.code : '';
   if (!titleSlug || !/^[a-zA-Z0-9-_]+$/.test(titleSlug)) return null;
-  if (!lang || !/^[a-zA-Z0-9+#._-]+$/.test(lang)) return null;
+  if (!lang || !/^[a-zA-Z0-9+#._ -]+$/.test(lang)) return null;
   if (!code.trim() || code.length > 1_000_000) return null;
 
   const title = safeString(rawProblem.title, 220) || titleSlug;
@@ -235,6 +235,12 @@ const showManualSyncModal = async (solvedProblem) => {
   pathRow.appendChild(pathLabel);
   pathRow.appendChild(pathInputContainer);
 
+  const conflictEl = document.createElement('div');
+  conflictEl.className = 'modal-status-msg warning-state';
+  conflictEl.setAttribute('role', 'status');
+  conflictEl.setAttribute('aria-live', 'polite');
+  conflictEl.style.display = 'none';
+
   const statusEl = document.createElement('p');
   statusEl.className = 'modal-status-msg';
   statusEl.setAttribute('role', 'status');
@@ -244,6 +250,7 @@ const showManualSyncModal = async (solvedProblem) => {
   bodyEl.appendChild(probInfo);
   bodyEl.appendChild(targetInfo);
   bodyEl.appendChild(pathRow);
+  bodyEl.appendChild(conflictEl);
   bodyEl.appendChild(statusEl);
 
   // Footer
@@ -278,9 +285,51 @@ const showManualSyncModal = async (solvedProblem) => {
     repoText.textContent = cleaned || 'Not Configured';
   });
 
+  const checkPathConflict = (candidatePath) => {
+    const trimmed = (candidatePath || '').trim();
+    if (!trimmed) {
+      conflictEl.style.display = 'none';
+      conflictEl.textContent = '';
+      return;
+    }
+    chrome.runtime.sendMessage({
+      type: 'CHECK_PATH_CONFLICT',
+      data: { path: trimmed, id: solvedProblem.id, slug: solvedProblem.slug }
+    }, (res) => {
+      if (chrome.runtime.lastError || !res || !res.conflict) {
+        conflictEl.style.display = 'none';
+        conflictEl.textContent = '';
+        return;
+      }
+      conflictEl.textContent = '';
+      const msg = document.createElement('span');
+      msg.textContent = `Path already used by "${res.conflictingTitle}". Pushing will overwrite it.`;
+      conflictEl.appendChild(msg);
+      if (res.suggestedPath && res.suggestedPath !== trimmed) {
+        const useUniqueBtn = document.createElement('button');
+        useUniqueBtn.type = 'button';
+        useUniqueBtn.className = 'path-conflict-btn';
+        useUniqueBtn.textContent = `Use unique path (${res.suggestedPath.split('/').pop()})`;
+        useUniqueBtn.addEventListener('click', () => {
+          pathInput.value = res.suggestedPath;
+          checkPathConflict(res.suggestedPath);
+        });
+        conflictEl.appendChild(useUniqueBtn);
+      }
+      conflictEl.style.display = 'flex';
+    });
+  };
+
   // Calculate and retrieve default sync path from background
   chrome.runtime.sendMessage({ type: 'GET_SYNC_PATH', data: solvedProblem }, (syncPath) => {
     pathInput.value = syncPath || '';
+    checkPathConflict(pathInput.value);
+  });
+
+  let conflictDebounce = null;
+  pathInput.addEventListener('input', () => {
+    if (conflictDebounce) clearTimeout(conflictDebounce);
+    conflictDebounce = setTimeout(() => checkPathConflict(pathInput.value), 200);
   });
 
   // Fade-in animation
@@ -396,9 +445,29 @@ window.addEventListener('message', (event) => {
       // 2. Fetch configuration to decide between manual prompt vs background auto-queueing
       chrome.runtime.sendMessage({ type: 'CHECK_SYNC_CONFIG' }, (config) => {
         if (config && config.githubEnabled) {
-          showManualSyncModal(activeProblem);
+          if (config.syncMode === 'auto') {
+            chrome.runtime.sendMessage({
+              type: 'COMMIT_SUBMISSION',
+              data: activeProblem
+            }, (res) => {
+              if (chrome.runtime.lastError || !res || !res.success) {
+                console.warn('[CommitDSA] Auto-sync error:', chrome.runtime.lastError?.message || res?.error);
+              } else {
+                console.log(`[CommitDSA] Auto-synced submission: ${activeProblem.id}`);
+              }
+            });
+          } else {
+            showManualSyncModal(activeProblem);
+          }
         }
       });
     });
+  });
+});
+
+// Notify background worker when network reconnects so deferred queue resumes immediately
+window.addEventListener('online', () => {
+  chrome.runtime.sendMessage({ type: 'NETWORK_ONLINE' }, () => {
+    void chrome.runtime.lastError;
   });
 });

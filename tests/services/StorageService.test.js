@@ -109,4 +109,33 @@ describe('StorageService tests', () => {
     // The successful update should complete because the promise queue caught the failed one
     expect(mockStore['value']).toBe('initial_success');
   });
+
+  it('should serialize concurrent multi-key transactions via updateMany without lost updates', async () => {
+    mockStore['gfg_solvedSlugs'] = [];
+    mockStore['gfg_solvedStats'] = { total: 0, easy: 0, medium: 0, hard: 0 };
+
+    const recordSolve = (slug) =>
+      StorageService.updateMany(['gfg_solvedSlugs', 'gfg_solvedStats'], async (data) => {
+        await new Promise(resolve => setTimeout(resolve, 15));
+        const slugs = [...(data.gfg_solvedSlugs || [])];
+        const stats = { ...(data.gfg_solvedStats || { total: 0, easy: 0, medium: 0, hard: 0 }) };
+        if (!slugs.includes(slug)) {
+          slugs.push(slug);
+          stats.medium += 1;
+          stats.total += 1;
+        }
+        return { gfg_solvedSlugs: slugs, gfg_solvedStats: stats };
+      });
+
+    await Promise.all([
+      recordSolve('prob-1'),
+      recordSolve('prob-2'),
+      recordSolve('prob-3'),
+      recordSolve('prob-2') // duplicate should not double count
+    ]);
+
+    expect(mockStore['gfg_solvedSlugs']).toEqual(['prob-1', 'prob-2', 'prob-3']);
+    expect(mockStore['gfg_solvedStats'].total).toBe(3);
+    expect(mockStore['gfg_solvedStats'].medium).toBe(3);
+  });
 });

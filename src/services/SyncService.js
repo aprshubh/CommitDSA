@@ -3,35 +3,39 @@
 import { NetworkError, InvalidTokenError, RepoNotFoundError, RateLimitError } from '../utils/errors.js';
 import { Logger } from '../utils/Logger.js';
 import {
-  getSyncPath,
   sanitizeRepoFilePath,
   encodeRepoFilePath,
-  isValidRepoPath,
-  sanitizePlatformUrl
+  isValidRepoPath
 } from '../utils/path.js';
 
 const log = new Logger('SyncService');
 
+const SAFE_HANDLE_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+
 /**
- * Escapes untrusted text for safe inclusion inside Markdown table cells and link labels.
- * @param {string} value
- * @returns {string}
+ * Normalizes a numeric stat value into a safe non-negative integer.
+ * @param {any} value
+ * @returns {number}
  */
-function escapeMarkdownText(value) {
-  if (typeof value !== 'string') return '';
-  return value
-    .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
-    .replace(/([\\|\[\]<>])/g, '\\$1')
-    .trim();
+function toSafeCount(value) {
+  const num = Number(value);
+  return Number.isFinite(num) && num > 0 ? Math.floor(num) : 0;
 }
 
 /**
- * Encodes parentheses in URLs so they cannot break out of Markdown [label](url) links.
- * @param {string} url
- * @returns {string}
+ * Checks whether a platform stats object contains usable dashboard data.
+ * @param {any} stats
+ * @returns {boolean}
  */
-function escapeMarkdownUrl(url) {
-  return url.replace(/\(/g, '%28').replace(/\)/g, '%29');
+function hasPlatformStats(stats) {
+  if (!stats || typeof stats !== 'object') return false;
+  return (
+    typeof stats.total === 'number' ||
+    typeof stats.easy === 'number' ||
+    typeof stats.medium === 'number' ||
+    typeof stats.hard === 'number' ||
+    typeof stats.basic === 'number'
+  );
 }
 
 /**
@@ -211,16 +215,18 @@ export class SyncService {
   }
 
   /**
-   * Updates the repository's README.md file with the solved problems portfolio.
-   * 
-   * @param {Array<Object>} completedItems - List of completed QueueItems.
+   * Updates the repository's README.md file with real fetched dashboard statistics.
+   *
+   * @param {Object} platformStats - Fetched platform stats from dashboard storage.
+   * @param {Object|null} [platformStats.leetcode] - LeetCode solved stats.
+   * @param {Object|null} [platformStats.gfg] - GeeksforGeeks solved stats.
    * @param {Object} config - Config settings.
    * @param {string} config.githubToken - GitHub Personal Access Token.
    * @param {string} config.githubRepo - target repository 'username/repo'.
    * @param {string} [config.githubBranch] - Optional target branch name (defaults to 'main').
    * @returns {Promise<boolean>}
    */
-  static async updateReadme(completedItems, config) {
+  static async updateReadme(platformStats, config) {
     const { githubToken, githubRepo, githubBranch = 'main' } = config;
     if (!githubToken || !githubRepo) return false;
     if (!isValidRepoPath(githubRepo)) {
@@ -228,11 +234,17 @@ export class SyncService {
       return false;
     }
 
+    const portfolioMarkdown = this._generatePortfolioMarkdown(platformStats);
+    if (!portfolioMarkdown) {
+      log.debug('Skipping README update: no fetched platform stats available.');
+      return false;
+    }
+
     const authHeader = `token ${githubToken}`;
     const baseUrl = `https://api.github.com/repos/${githubRepo}/contents/README.md`;
     const getUrl = githubBranch ? `${baseUrl}?ref=${encodeURIComponent(githubBranch)}` : baseUrl;
 
-    log.debug(`Fetching README.md from repo to update portfolio...`);
+    log.debug(`Fetching README.md from repo to update stats...`);
 
     let getRes;
     let existingContent = '';
@@ -249,7 +261,7 @@ export class SyncService {
       if (getRes.ok) {
         const getJson = await getRes.json();
         if (getJson.encoding === 'none' || typeof getJson.content !== 'string') {
-          log.warn('README.md is too large or has unsupported encoding; skipping portfolio update to avoid data loss.');
+          log.warn('README.md is too large or has unsupported encoding; skipping stats update to avoid data loss.');
           return false;
         }
         sha = getJson.sha;
@@ -265,9 +277,6 @@ export class SyncService {
       return false;
     }
 
-    // Generate the portfolio markdown
-    const portfolioMarkdown = this._generatePortfolioMarkdown(completedItems);
-
     const startMarker = '<!-- COMMITDSA_START -->';
     const endMarker = '<!-- COMMITDSA_END -->';
 
@@ -277,7 +286,7 @@ export class SyncService {
     if (startIndex !== -1 && endMarkerIndex !== -1 && endMarkerIndex > startIndex) {
       // Replace existing content between markers
       const endIndex = endMarkerIndex + endMarker.length;
-      
+
       updatedContent = existingContent.substring(0, startIndex) +
                        portfolioMarkdown +
                        existingContent.substring(endIndex);
@@ -292,7 +301,7 @@ export class SyncService {
 
     // Push the updated README.md back to GitHub
     const body = {
-      message: 'docs: update DSA portfolio README [skip ci]',
+      message: 'docs: update DSA stats README [skip ci]',
       content: encodeBase64Utf8(updatedContent),
     };
     if (sha) body.sha = sha;
@@ -314,7 +323,7 @@ export class SyncService {
         return false;
       }
 
-      log.info('README.md portfolio updated successfully.');
+      log.info('README.md stats updated successfully.');
       return true;
     } catch (err) {
       log.warn('Failed to commit README.md update due to network/CORS error:', err);
@@ -323,109 +332,95 @@ export class SyncService {
   }
 
   /**
-   * Generates the markdown string for the portfolio.
-   * 
+   * Generates a clean Markdown stats block from real fetched dashboard statistics.
+   * Returns empty string when no platform stats are available.
+   *
    * @private
-   * @param {Array<Object>} completedItems - List of completed QueueItems.
+   * @param {Object} [platformStats] - { leetcode, gfg } stats objects from storage.
    * @returns {string}
    */
-  static _generatePortfolioMarkdown(completedItems) {
-    // 1. Calculate Statistics
-    let leetcode = { total: 0, easy: 0, medium: 0, hard: 0 };
-    let gfg = { total: 0, easy: 0, medium: 0, hard: 0, basic: 0, school: 0 };
+  static _generatePortfolioMarkdown(platformStats) {
+    if (!platformStats || typeof platformStats !== 'object') return '';
 
-    completedItems.forEach(item => {
-      const p = item.payload;
-      const platform = p.platform.toLowerCase();
-      const diff = p.difficulty.toLowerCase().trim();
+    const lcRaw = hasPlatformStats(platformStats.leetcode) ? platformStats.leetcode : null;
+    const gfgRaw = hasPlatformStats(platformStats.gfg) ? platformStats.gfg : null;
 
-      if (platform === 'leetcode') {
-        leetcode.total++;
-        if (diff === 'easy') leetcode.easy++;
-        else if (diff === 'medium') leetcode.medium++;
-        else if (diff === 'hard') leetcode.hard++;
-      } else if (platform === 'gfg') {
-        gfg.total++;
-        if (diff === 'easy') gfg.easy++;
-        else if (diff === 'medium') gfg.medium++;
-        else if (diff === 'hard') gfg.hard++;
-        else if (diff === 'basic') gfg.basic++;
-        else if (diff === 'school') gfg.school++;
-      }
-    });
+    if (!lcRaw && !gfgRaw) return '';
 
-    const totalStats = {
-      total: leetcode.total + gfg.total,
-      easy: leetcode.easy + gfg.easy,
-      medium: leetcode.medium + gfg.medium,
-      hard: leetcode.hard + gfg.hard,
-      other: (gfg.basic || 0) + (gfg.school || 0)
-    };
+    const lc = lcRaw
+      ? {
+          username: typeof lcRaw.username === 'string' && SAFE_HANDLE_RE.test(lcRaw.username.trim())
+            ? lcRaw.username.trim()
+            : '',
+          total: toSafeCount(lcRaw.total),
+          easy: toSafeCount(lcRaw.easy),
+          medium: toSafeCount(lcRaw.medium),
+          hard: toSafeCount(lcRaw.hard),
+          ranking: toSafeCount(lcRaw.ranking)
+        }
+      : null;
 
-    // Sort completedItems by platform and difficulty
-    const difficultyWeight = {
-      'easy': 1,
-      'medium': 2,
-      'hard': 3,
-      'basic': 4,
-      'school': 5
-    };
+    const gfg = gfgRaw
+      ? {
+          username: typeof gfgRaw.username === 'string' && SAFE_HANDLE_RE.test(gfgRaw.username.trim())
+            ? gfgRaw.username.trim()
+            : '',
+          total: toSafeCount(gfgRaw.total),
+          easy: toSafeCount(gfgRaw.easy),
+          medium: toSafeCount(gfgRaw.medium),
+          hard: toSafeCount(gfgRaw.hard),
+          basic: toSafeCount(gfgRaw.basic),
+          score: toSafeCount(gfgRaw.score)
+        }
+      : null;
 
-    const sortedItems = [...completedItems].sort((a, b) => {
-      const platA = a.payload.platform.toLowerCase();
-      const platB = b.payload.platform.toLowerCase();
-      if (platA !== platB) {
-        return platA === 'leetcode' ? -1 : 1;
-      }
+    const showBasic = Boolean(gfg && gfg.basic > 0);
+    const showRankOrScore = Boolean((lc && lc.ranking > 0) || (gfg && gfg.score > 0));
 
-      const diffA = a.payload.difficulty.toLowerCase();
-      const diffB = b.payload.difficulty.toLowerCase();
-      const weightA = difficultyWeight[diffA] || 99;
-      const weightB = difficultyWeight[diffB] || 99;
-      if (weightA !== weightB) {
-        return weightA - weightB;
-      }
-
-      return a.payload.title.localeCompare(b.payload.title);
-    });
-
-    // Build markdown content
     let md = '<!-- COMMITDSA_START -->\n';
-    md += '# DSA Portfolio\n\n';
-    md += 'Welcome to my DSA solutions portfolio! This repository contains my solved problems on LeetCode and GeeksforGeeks, synchronized automatically using [CommitDSA](https://github.com/aprshubh/CommitDSA).\n\n';
+    md += '# DSA Progress\n\n';
+    md += 'Automatically updated by [CommitDSA](https://github.com/aprshubh/CommitDSA).\n\n';
     md += '## Statistics\n\n';
-    md += '| Platform | Total Solved | Easy | Medium | Hard |' + (totalStats.other > 0 ? ' Basic/School |' : '') + '\n';
-    md += '| --- | --- | --- | --- | --- |' + (totalStats.other > 0 ? ' --- |' : '') + '\n';
-    
-    // LeetCode Stats Row
-    md += `| LeetCode | ${leetcode.total} | ${leetcode.easy} | ${leetcode.medium} | ${leetcode.hard} |` + (totalStats.other > 0 ? ' - |' : '') + '\n';
-    
-    // GFG Stats Row
-    md += `| GeeksforGeeks | ${gfg.total} | ${gfg.easy} | ${gfg.medium} | ${gfg.hard} |` + (totalStats.other > 0 ? ` ${gfg.basic + gfg.school} |` : '') + '\n';
-    
-    // Combined Total Row
-    md += `| **Total** | **${totalStats.total}** | **${totalStats.easy}** | **${totalStats.medium}** | **${totalStats.hard}** |` + (totalStats.other > 0 ? ` **${totalStats.other}** |` : '') + '\n\n';
 
-    md += '## Solved Problems\n\n';
-    md += '| # | Problem | Platform | Difficulty | Language | Code |\n';
-    md += '| --- | --- | --- | --- | --- | --- |\n';
+    const headers = ['Platform', 'Total Solved', 'Easy', 'Medium', 'Hard'];
+    if (showBasic) headers.push('Basic/School');
+    if (showRankOrScore) headers.push('Rank / Score');
 
-    sortedItems.forEach((item, index) => {
-      const p = item.payload;
-      const platName = p.platform.toLowerCase() === 'leetcode' ? 'LeetCode' : 'GeeksforGeeks';
-      const rawPath = sanitizeRepoFilePath(p.customPath) || getSyncPath(p.platform, p.difficulty, p.title, p.language);
-      const codeLink = `[Code](./${escapeMarkdownUrl(encodeRepoFilePath(rawPath))})`;
-      
-      const escapedTitle = escapeMarkdownText(p.title);
-      const safeUrl = sanitizePlatformUrl(p.url, p.platform);
-      const problemCell = safeUrl
-        ? `[${escapedTitle}](${escapeMarkdownUrl(safeUrl)})`
-        : escapedTitle;
-      const escapedDiff = escapeMarkdownText(p.difficulty);
-      const escapedLang = escapeMarkdownText((p.language || '').toUpperCase());
-      
-      md += `| ${index + 1} | ${problemCell} | ${platName} | ${escapedDiff} | ${escapedLang} | ${codeLink} |\n`;
-    });
+    md += `| ${headers.join(' | ')} |\n`;
+    md += `| ${headers.map(() => '---').join(' | ')} |\n`;
+
+    if (lc) {
+      const label = lc.username
+        ? `[LeetCode](https://leetcode.com/u/${encodeURIComponent(lc.username)}/)`
+        : 'LeetCode';
+      const cells = [label, String(lc.total), String(lc.easy), String(lc.medium), String(lc.hard)];
+      if (showBasic) cells.push('-');
+      if (showRankOrScore) cells.push(lc.ranking > 0 ? `#${lc.ranking.toLocaleString('en-US')}` : '-');
+      md += `| ${cells.join(' | ')} |\n`;
+    }
+
+    if (gfg) {
+      const label = gfg.username
+        ? `[GeeksforGeeks](https://www.geeksforgeeks.org/profile/${encodeURIComponent(gfg.username)})`
+        : 'GeeksforGeeks';
+      const cells = [label, String(gfg.total), String(gfg.easy), String(gfg.medium), String(gfg.hard)];
+      if (showBasic) cells.push(String(gfg.basic));
+      if (showRankOrScore) cells.push(gfg.score > 0 ? `Score: ${gfg.score.toLocaleString('en-US')}` : '-');
+      md += `| ${cells.join(' | ')} |\n`;
+    }
+
+    if (lc && gfg) {
+      const totalCells = [
+        '**Total**',
+        `**${lc.total + gfg.total}**`,
+        `**${lc.easy + gfg.easy}**`,
+        `**${lc.medium + gfg.medium}**`,
+        `**${lc.hard + gfg.hard}**`
+      ];
+      if (showBasic) totalCells.push(`**${gfg.basic}**`);
+      if (showRankOrScore) totalCells.push('-');
+      md += `| ${totalCells.join(' | ')} |\n`;
+    }
 
     md += '<!-- COMMITDSA_END -->';
     return md;

@@ -25,7 +25,7 @@
  * @property {string} githubRepo - Clean target repository path (e.g. 'username/repo')
  * @property {string} [githubBranch] - Repository branch to commit to (defaults to 'main')
  * @property {Array<string>} enabledPlatforms - Enabled platforms (e.g. ['leetcode', 'gfg'])
- * @property {string} syncMode - Sync mode. Currently always 'manual'.
+ * @property {string} syncMode - Sync mode ('manual' | 'auto').
  * @property {number} storageVersion - Internal DB schema version (current is 2)
  */
 
@@ -38,6 +38,7 @@
 /**
  * @typedef {Object} QueueItem
  * @property {string} id - Identifier matching the SolvedProblem.id
+ * @property {string} [revision] - Unique revision identifier for the enqueued payload
  * @property {string} status - Processing status ('pending' | 'processing' | 'completed' | 'failed')
  * @property {number} retryCount - Number of failed attempts
  * @property {number} createdAt - Timestamp when item was enqueued

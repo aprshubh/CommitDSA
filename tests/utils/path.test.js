@@ -8,7 +8,9 @@ import {
   getSyncPath,
   getActiveDateString,
   sanitizeRepoFilePath,
-  encodeRepoFilePath
+  encodeRepoFilePath,
+  findDestinationPathConflict,
+  disambiguateRepoFilePath
 } from '../../src/utils/path.js';
 
 describe('path.js utility tests', () => {
@@ -63,8 +65,21 @@ describe('path.js utility tests', () => {
       expect(getFileExtension('Rust')).toBe('rs');
     });
 
-    it('should fallback to cpp for unknown languages', () => {
-      expect(getFileExtension('Unknown')).toBe('cpp');
+    it('should resolve extensions for SQL dialects, shell, and additional languages', () => {
+      expect(getFileExtension('MySQL')).toBe('sql');
+      expect(getFileExtension('MSSQL')).toBe('sql');
+      expect(getFileExtension('Oracle SQL')).toBe('sql');
+      expect(getFileExtension('PostgreSQL')).toBe('sql');
+      expect(getFileExtension('Bash')).toBe('sh');
+      expect(getFileExtension('Dart')).toBe('dart');
+      expect(getFileExtension('Elixir')).toBe('ex');
+      expect(getFileExtension('Erlang')).toBe('erl');
+      expect(getFileExtension('Perl')).toBe('pl');
+    });
+
+    it('should fallback to txt for unknown languages instead of cpp', () => {
+      expect(getFileExtension('Unknown')).toBe('txt');
+      expect(getFileExtension('')).toBe('txt');
     });
   });
 
@@ -150,6 +165,50 @@ describe('path.js utility tests', () => {
       expect(sanitizePlatformUrl('javascript:alert(1)', 'leetcode')).toBe('');
       expect(sanitizePlatformUrl('https://evil.com/leetcode.com/problems/two-sum/', 'leetcode')).toBe('');
       expect(sanitizePlatformUrl('//evil.com/phish', 'gfg')).toBe('');
+    });
+  });
+
+  describe('findDestinationPathConflict & disambiguateRepoFilePath', () => {
+    it('should detect destination path conflicts with a different problem id', () => {
+      const queue = [
+        {
+          id: 'gfg-prob-a-cpp',
+          status: 'completed',
+          retryCount: 0,
+          createdAt: 1,
+          lastAttempt: 1,
+          retryable: true,
+          error: null,
+          payload: {
+            id: 'gfg-prob-a-cpp',
+            title: 'Two Sum',
+            slug: 'prob-a',
+            platform: 'GFG',
+            language: 'cpp',
+            difficulty: 'Medium',
+            topics: [],
+            code: 'int main() {}',
+            url: 'https://practice.geeksforgeeks.org/problems/prob-a/1',
+            solvedAt: 1
+          }
+        }
+      ];
+
+      const conflict = findDestinationPathConflict(queue, 'GFG/Medium/0_TwoSum.cpp', 'gfg-prob-b-cpp');
+      expect(conflict).not.toBeNull();
+      expect(conflict?.id).toBe('gfg-prob-a-cpp');
+
+      // Same problem id is not a conflict
+      const selfCheck = findDestinationPathConflict(queue, 'GFG/Medium/0_TwoSum.cpp', 'gfg-prob-a-cpp');
+      expect(selfCheck).toBeNull();
+    });
+
+    it('should append sanitized slug before extension when disambiguating paths', () => {
+      expect(disambiguateRepoFilePath('GFG/Medium/0_TwoSum.cpp', 'two-sum-ii'))
+        .toBe('GFG/Medium/0_TwoSum_two-sum-ii.cpp');
+      // Idempotent if already suffixed
+      expect(disambiguateRepoFilePath('GFG/Medium/0_TwoSum_two-sum-ii.cpp', 'two-sum-ii'))
+        .toBe('GFG/Medium/0_TwoSum_two-sum-ii.cpp');
     });
   });
 });

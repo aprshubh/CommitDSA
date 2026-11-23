@@ -2,7 +2,11 @@
 
 import { StorageService } from './StorageService.js';
 import { SyncService } from './SyncService.js';
-import { getSyncPath, sanitizeRepoFilePath } from '../utils/path.js';
+import {
+  resolveItemRepoPath,
+  findDestinationPathConflict,
+  disambiguateRepoFilePath
+} from '../utils/path.js';
 import { formatSourceCode, formatCommitMessage } from '../utils/sourceFormatter.js';
 import { QUEUE_STATUS } from '../utils/constants.js';
 import { Logger } from '../utils/Logger.js';
@@ -14,6 +18,16 @@ export const QUEUE_RETRY_ALARM = 'retry_sync_queue';
 
 let isProcessing = false;
 let pendingRescan = false;
+let revisionSeq = 0;
+
+function createRevision() {
+  revisionSeq += 1;
+  return `${Date.now()}-${revisionSeq}`;
+}
+
+function revisionsMatch(itemRevision, expectedRevision) {
+  return (itemRevision ?? null) === (expectedRevision ?? null);
+}
 
 export class QueueService {
   /**
@@ -33,23 +47,42 @@ export class QueueService {
       // Find if item already exists
       const existingIdx = queue.findIndex(item => item.id === dedupeKey);
 
+      // Avoid silent overwrites when auto-generated paths collide with a different problem
+      let payloadToStore = solvedProblem;
+      if (!solvedProblem.customPath) {
+        const autoPath = resolveItemRepoPath(solvedProblem);
+        const conflict = findDestinationPathConflict(queue, autoPath, dedupeKey);
+        if (conflict) {
+          const uniquePath = disambiguateRepoFilePath(autoPath, solvedProblem.slug);
+          log.warn(`Path collision detected for ${dedupeKey} with ${conflict.id} (${autoPath}). Using ${uniquePath}.`);
+          payloadToStore = { ...solvedProblem, customPath: uniquePath };
+        }
+      }
+
       /** @type {import('../models/types.js').QueueItem} */
       const newItem = {
         id: dedupeKey,
+        revision: createRevision(),
         status: QUEUE_STATUS.PENDING,
         retryCount: 0,
         createdAt: Date.now(),
         lastAttempt: 0,
         retryable: true,
         error: null,
-        payload: solvedProblem
+        payload: payloadToStore
       };
 
       if (existingIdx !== -1) {
-        // If existing is already completed, ignore or overwrite if the code has changed
+        // If existing is already completed or currently processing with identical code & path, skip
         const existing = queue[existingIdx];
-        if (existing.status === QUEUE_STATUS.COMPLETED && existing.payload.code === solvedProblem.code) {
-          log.debug(`Item ${dedupeKey} is already synced with identical content. Skipping.`);
+        const sameCode = existing.payload?.code === payloadToStore.code;
+        const samePath = resolveItemRepoPath(existing.payload) === resolveItemRepoPath(payloadToStore);
+        if (
+          (existing.status === QUEUE_STATUS.COMPLETED || existing.status === QUEUE_STATUS.PROCESSING) &&
+          sameCode &&
+          samePath
+        ) {
+          log.debug(`Item ${dedupeKey} is already synced/syncing with identical content. Skipping.`);
           return queue;
         }
         
@@ -58,7 +91,7 @@ export class QueueService {
           newItem.retryCount = existing.retryCount;
         }
 
-        log.debug(`Overwriting existing queue item: ${dedupeKey} (previous status: ${existing.status})`);
+        log.debug(`Updating existing queue item: ${dedupeKey} (previous status: ${existing.status}, new revision: ${newItem.revision})`);
         queue[existingIdx] = newItem;
       } else {
         queue.push(newItem);
@@ -94,8 +127,17 @@ export class QueueService {
         pendingRescan = false;
 
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-          log.warn('Device is offline. Skipping queue processing.');
-          return;
+          log.warn('Device is offline. Deferring queue processing until connection returns.');
+          const offlineData = await StorageService.get('syncQueue');
+          const offlineQueue = offlineData.syncQueue || [];
+          const hasWork = offlineQueue.some(item =>
+            item.status === QUEUE_STATUS.PENDING ||
+            (item.status === QUEUE_STATUS.FAILED && item.retryable)
+          );
+          if (hasWork) {
+            nextRetryDelaySeconds = nextRetryDelaySeconds ? Math.min(nextRetryDelaySeconds, 60) : 60;
+          }
+          break;
         }
 
         // 1. Fetch UserConfig
@@ -151,15 +193,21 @@ export class QueueService {
           }
 
           log.info(`Syncing queue item: ${item.id}`);
+          const expectedRevision = item.revision;
 
-          // Update status to processing in storage
-          await this._updateItemStatus(item.id, QUEUE_STATUS.PROCESSING);
+          // Update status to processing in storage (guarded by revision)
+          const claimed = await this._updateItemStatus(item.id, QUEUE_STATUS.PROCESSING, expectedRevision);
+          if (!claimed) {
+            log.info(`Queue item ${item.id} was updated with a newer revision before processing started. Rescanning.`);
+            pendingRescan = true;
+            continue;
+          }
 
           try {
             const solvedProblem = item.payload;
             
             // Generate file configurations
-            const path = sanitizeRepoFilePath(solvedProblem.customPath) || getSyncPath(solvedProblem.platform, solvedProblem.difficulty, solvedProblem.title, solvedProblem.language);
+            const path = resolveItemRepoPath(solvedProblem);
             const content = formatSourceCode(solvedProblem);
             const commitMessage = formatCommitMessage(solvedProblem);
 
@@ -169,8 +217,12 @@ export class QueueService {
               { githubToken, githubRepo, githubBranch }
             );
 
-            // Mark completed
-            await this._updateItemStatus(item.id, QUEUE_STATUS.COMPLETED);
+            // Mark completed only if this revision is still the current one in storage
+            const markedCompleted = await this._updateItemStatus(item.id, QUEUE_STATUS.COMPLETED, expectedRevision);
+            if (!markedCompleted) {
+              log.info(`Newer revision arrived for ${item.id} during upload; keeping newer revision pending.`);
+              pendingRescan = true;
+            }
             anySynced = true;
             log.info(`Queue item sync complete: ${item.id}`);
 
@@ -198,14 +250,19 @@ export class QueueService {
               log.warn(`Rate limit hit. Pausing queue sync for ${delay} seconds.`);
               nextRetryDelaySeconds = nextRetryDelaySeconds ? Math.min(nextRetryDelaySeconds, delay) : delay;
               
-              // Mark failed but retryable, update retry count
-              await this._markItemFailed(item.id, reasonCode, errorMsg, retryCount, true);
+              // Mark failed but retryable, update retry count (guarded by revision)
+              const marked = await this._markItemFailed(item.id, reasonCode, errorMsg, retryCount, true, expectedRevision);
+              if (!marked) pendingRescan = true;
               
               // Break loop (stop processing queue immediately)
               break;
             }
 
-            await this._markItemFailed(item.id, reasonCode, errorMsg, retryCount, retryable);
+            const marked = await this._markItemFailed(item.id, reasonCode, errorMsg, retryCount, retryable, expectedRevision);
+            if (!marked) {
+              pendingRescan = true;
+              continue;
+            }
 
             if (retryable) {
               const backoffSec = Math.ceil((Math.pow(2, retryCount) * 2000) / 1000);
@@ -221,14 +278,27 @@ export class QueueService {
           }
         }
 
-        // Update README.md with portfolio if any items were synced successfully
+        // Update README.md with real dashboard stats if any items were synced successfully
         if (anySynced) {
           try {
-            const updatedData = await StorageService.get(['syncQueue']);
-            const updatedQueue = updatedData.syncQueue || [];
-            const completedItems = updatedQueue.filter(item => item.status === QUEUE_STATUS.COMPLETED);
-            log.info(`Sync completed. Updating README portfolio with ${completedItems.length} solved problems.`);
-            await SyncService.updateReadme(completedItems, { githubToken, githubRepo, githubBranch });
+            const statsData = await StorageService.get([
+              'enabledPlatforms',
+              'leetcode_solvedStats',
+              'gfg_solvedStats'
+            ]);
+            const enabledPlatforms = Array.isArray(statsData.enabledPlatforms)
+              ? statsData.enabledPlatforms
+              : ['leetcode', 'gfg'];
+            const platformStats = {
+              leetcode: enabledPlatforms.includes('leetcode') ? (statsData.leetcode_solvedStats || null) : null,
+              gfg: enabledPlatforms.includes('gfg') ? (statsData.gfg_solvedStats || null) : null
+            };
+            if (platformStats.leetcode || platformStats.gfg) {
+              log.info('Sync completed. Updating README with latest dashboard stats.');
+              await SyncService.updateReadme(platformStats, { githubToken, githubRepo, githubBranch });
+            } else {
+              log.debug('Sync completed. Skipping README update (no fetched platform stats yet).');
+            }
           } catch (readmeErr) {
             log.error('Non-blocking README update failed:', readmeErr);
           }
@@ -267,15 +337,20 @@ export class QueueService {
 
   /**
    * Safe transaction helper to update an item's status in storage.
+   * Only updates if the stored revision matches expectedRevision.
    * 
    * @private
    * @param {string} itemId
    * @param {string} status
+   * @param {string} [expectedRevision]
+   * @returns {Promise<boolean>} True if the item matched and was updated.
    */
-  static async _updateItemStatus(itemId, status) {
+  static async _updateItemStatus(itemId, status, expectedRevision) {
+    let updated = false;
     await StorageService.update('syncQueue', (queue = []) => {
       return queue.map(item => {
-        if (item.id === itemId) {
+        if (item.id === itemId && revisionsMatch(item.revision, expectedRevision)) {
+          updated = true;
           return {
             ...item,
             status,
@@ -285,10 +360,12 @@ export class QueueService {
         return item;
       });
     });
+    return updated;
   }
 
   /**
    * Safe transaction helper to mark a queue item as failed with detailed metadata.
+   * Only updates if the stored revision matches expectedRevision.
    * 
    * @private
    * @param {string} itemId
@@ -296,11 +373,15 @@ export class QueueService {
    * @param {string} message
    * @param {number} retryCount
    * @param {boolean} retryable
+   * @param {string} [expectedRevision]
+   * @returns {Promise<boolean>} True if the item matched and was updated.
    */
-  static async _markItemFailed(itemId, reason, message, retryCount, retryable) {
+  static async _markItemFailed(itemId, reason, message, retryCount, retryable, expectedRevision) {
+    let updated = false;
     await StorageService.update('syncQueue', (queue = []) => {
       return queue.map(item => {
-        if (item.id === itemId) {
+        if (item.id === itemId && revisionsMatch(item.revision, expectedRevision)) {
+          updated = true;
           return {
             ...item,
             status: QUEUE_STATUS.FAILED,
@@ -313,6 +394,37 @@ export class QueueService {
         return item;
       });
     });
+    return updated;
+  }
+
+  /**
+   * Resets all failed queue items (including non-retryable ones like INVALID_TOKEN)
+   * back to pending state with retryCount = 0 and immediately triggers queue processing.
+   *
+   * @returns {Promise<number>} Number of failed items reset for retry.
+   */
+  static async retryFailedItems() {
+    let resetCount = 0;
+    await StorageService.update('syncQueue', (queue = []) => {
+      return queue.map(item => {
+        if (item.status === QUEUE_STATUS.FAILED) {
+          resetCount += 1;
+          return {
+            ...item,
+            status: QUEUE_STATUS.PENDING,
+            retryCount: 0,
+            retryable: true,
+            lastAttempt: 0,
+            error: null
+          };
+        }
+        return item;
+      });
+    });
+
+    log.info(`Reset ${resetCount} failed queue item(s) to pending for retry.`);
+    await this.processQueue();
+    return resetCount;
   }
 
   /**

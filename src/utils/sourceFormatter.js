@@ -44,14 +44,29 @@ export function formatSourceCode(solvedProblem) {
     return `"""\nProblem Link : ${problemUrl}\nPlatform     : ${safePlatform}\nDifficulty   : ${safeDifficulty}\n"""\n\n${code}\n`;
   }
 
-  if (extension === 'rb') {
+  if (['rb', 'sh', 'pl', 'ex', 'r'].includes(extension)) {
     const hashHeader = `# Problem Link : ${problemUrl}\n# Platform     : ${safePlatform}\n# Difficulty   : ${safeDifficulty}`;
     return `${hashHeader}\n\n${code}\n`;
   }
 
-  if (extension === 'sql') {
-    const sqlHeader = `-- Problem Link : ${problemUrl}\n-- Platform     : ${safePlatform}\n-- Difficulty   : ${safeDifficulty}`;
-    return `${sqlHeader}\n\n${code}\n`;
+  if (['sql', 'lua', 'hs'].includes(extension)) {
+    const dashHeader = `-- Problem Link : ${problemUrl}\n-- Platform     : ${safePlatform}\n-- Difficulty   : ${safeDifficulty}`;
+    return `${dashHeader}\n\n${code}\n`;
+  }
+
+  if (extension === 'erl') {
+    const percentHeader = `% Problem Link : ${problemUrl}\n% Platform     : ${safePlatform}\n% Difficulty   : ${safeDifficulty}`;
+    return `${percentHeader}\n\n${code}\n`;
+  }
+
+  if (['rkt', 'clj'].includes(extension)) {
+    const semiHeader = `; Problem Link : ${problemUrl}\n; Platform     : ${safePlatform}\n; Difficulty   : ${safeDifficulty}`;
+    return `${semiHeader}\n\n${code}\n`;
+  }
+
+  if (extension === 'txt') {
+    const plainHeader = `Problem Link : ${problemUrl}\nPlatform     : ${safePlatform}\nDifficulty   : ${safeDifficulty}`;
+    return `${plainHeader}\n\n${code}\n`;
   }
 
   const commentBlock = `/**\n * Problem Link : ${problemUrl}\n * Platform     : ${safePlatform}\n * Difficulty   : ${safeDifficulty}\n */`;

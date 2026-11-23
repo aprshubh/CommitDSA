@@ -82,4 +82,26 @@ export class StorageService {
       });
     return updateQueue;
   }
+
+  /**
+   * Performs a serialized atomic read-modify-write across multiple storage keys.
+   * Shares the same promise queue as `update` to guarantee strict ordering.
+   *
+   * @param {string[]} keys - Storage keys to read.
+   * @param {function(Object): Object | Promise<Object>} updaterFn - Receives current values and returns key-value updates to write.
+   * @returns {Promise<Object>} Resolves with the written updates object.
+   */
+  static async updateMany(keys, updaterFn) {
+    updateQueue = updateQueue
+      .catch(() => {}) // absorb previous errors so the chain never dies
+      .then(async () => {
+        const data = await this.get(keys);
+        const updates = await updaterFn(data);
+        if (updates && typeof updates === 'object' && Object.keys(updates).length > 0) {
+          await this.set(updates);
+        }
+        return updates;
+      });
+    return updateQueue;
+  }
 }

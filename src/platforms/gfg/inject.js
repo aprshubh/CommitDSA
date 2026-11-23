@@ -134,20 +134,37 @@
         }
       } catch (e) {}
     }
+    // CodeMirror fallback
+    try {
+      const cm = document.querySelector('.CodeMirror');
+      if (cm && cm.CodeMirror && typeof cm.CodeMirror.getOption === 'function') {
+        const mode = cm.CodeMirror.getOption('mode');
+        if (typeof mode === 'string' && mode) return mode.split('/').pop();
+        if (mode && typeof mode === 'object' && mode.name) return String(mode.name);
+      }
+    } catch (e) {}
     return '';
   }
 
   // ─── Network Normalizer & Sender ───────────────────────────────────────────
 
-  function dispatchSolvedSubmission(titleSlug) {
-    let code = getCodeFromAce();
-    let lang = getLanguageFromAce();
+  function dispatchSolvedSubmission(titleSlug, meta = {}) {
+    let code = '';
+    let lang = '';
 
-    // Recover from cache if DOM scrapers miss the latest payload
+    // 1. Prioritize cached submitted payload
     const cached = window._lastGfgSubmittedCode[titleSlug];
     if (cached && (Date.now() - cached.timestamp) < 120000) {
       code = cached.code;
       if (cached.lang) lang = cached.lang;
+    }
+
+    // 2. Fallback to Ace / CodeMirror / textarea editor
+    if (!code) {
+      code = getCodeFromAce();
+    }
+    if (!lang) {
+      lang = getLanguageFromAce();
     }
 
     if (!code || code.trim().length === 0) {
@@ -164,7 +181,7 @@
       code: code,
       url: `https://practice.geeksforgeeks.org/problems/${titleSlug}/1`,
       topics: [],
-      metadata: {}
+      metadata: meta
     };
 
     window.postMessage({
@@ -173,11 +190,20 @@
     }, window.location.origin);
   }
 
-  function hasAcceptedVerdictText(value) {
-    const text = (value || '').toString().toLowerCase();
-    if (!text) return false;
-    if (/\b(incorrect|not\s+correct|wrong|failed|error)\b/.test(text)) return false;
-    return /\b(correct|accepted)\b/.test(text);
+  const EXACT_GFG_ACCEPTED_VERDICTS = new Set([
+    'correct',
+    'accepted',
+    'correct answer',
+    'problem solved successfully',
+    'all test cases passed'
+  ]);
+
+  function isExactAcceptedVerdict(value) {
+    if (typeof value !== 'string') return false;
+    const normalized = value.toLowerCase().replace(/[!.\s]+/g, ' ').trim();
+    if (!normalized) return false;
+    if (/\b(incorrect|not\s+correct|wrong|failed|error|partial)\b/.test(normalized)) return false;
+    return EXACT_GFG_ACCEPTED_VERDICTS.has(normalized);
   }
 
   function isGfgSubmissionEndpoint(url) {
@@ -203,29 +229,56 @@
     );
   }
 
-  function triggerDebouncedDispatch(slug) {
+  function triggerDebouncedDispatch(slug, submissionId) {
+    const now = Date.now();
+    if (submissionId) {
+      const subKey = `_sub_${submissionId}`;
+      if (window._pendingGfgSyncJobs[subKey] && (now - window._pendingGfgSyncJobs[subKey]) < 300000) {
+        return;
+      }
+      window._pendingGfgSyncJobs[subKey] = now;
+      dispatchSolvedSubmission(slug, { submissionId: String(submissionId) });
+      return;
+    }
     const key = '_last_' + slug;
-    if (!window._pendingGfgSyncJobs[key] || Date.now() - window._pendingGfgSyncJobs[key] > 5000) {
-      window._pendingGfgSyncJobs[key] = Date.now();
+    if (!window._pendingGfgSyncJobs[key] || now - window._pendingGfgSyncJobs[key] > 5000) {
+      window._pendingGfgSyncJobs[key] = now;
       dispatchSolvedSubmission(slug);
     }
   }
 
-  // Helper to determine GFG acceptance from response payload
+  // Helper to determine GFG acceptance from structured response payload
   function isGfgAccepted(data) {
     if (!data || typeof data !== 'object') return false;
-    if (hasAcceptedVerdictText(data.verdict || data.result)) return true;
-    if (data.percent === 100 || data.percent === '100') return true;
-    if (data.passed === true || data.allTestCasesPassed === true) return true;
+    // 1. Structured API status & flags (highest reliability)
+    if (data.status === 'SUCCESS' && (data.sub_status === 1 || data.view_mode === 'correct')) return true;
     if (data.view_mode === 'correct') return true;
-    if (data.status === 'SUCCESS' && data.sub_status === 1) return true;
+    if (data.passed === true || data.allTestCasesPassed === true) return true;
+    if (data.percent === 100 || data.percent === '100') return true;
+
+    // 2. Exact verdict / result fields
+    if (isExactAcceptedVerdict(data.verdict) || isExactAcceptedVerdict(data.result)) return true;
     if (data.message && typeof data.message === 'object') {
-      if (hasAcceptedVerdictText(data.message.verdict || data.message.status || data.message.result)) return true;
+      if (
+        isExactAcceptedVerdict(data.message.verdict) ||
+        isExactAcceptedVerdict(data.message.status) ||
+        isExactAcceptedVerdict(data.message.result)
+      ) {
+        return true;
+      }
     }
-    if (typeof data.message === 'string') {
-      if (hasAcceptedVerdictText(data.message)) return true;
+
+    // 3. Last fallback: exact known GFG success message phrases only (prevents generic "correct" false positives)
+    if (typeof data.message === 'string' && isExactAcceptedVerdict(data.message)) {
+      return true;
     }
     return false;
+  }
+
+  function extractGfgSubmissionId(data) {
+    if (!data || typeof data !== 'object') return '';
+    const raw = data.submission_id || data.sub_id || data.id || (data.message && data.message.submission_id) || '';
+    return raw ? String(raw) : '';
   }
 
   // ─── Request Interceptor ───────────────────────────────────────────────────
@@ -286,7 +339,7 @@
         const clone = response.clone();
         const data = await clone.json();
         if (isGfgAccepted(data)) {
-          triggerDebouncedDispatch(getTitleSlug());
+          triggerDebouncedDispatch(getTitleSlug(), extractGfgSubmissionId(data));
         }
       } catch (e) {}
     }
@@ -318,7 +371,7 @@
       try {
         const data = JSON.parse(this.responseText);
         if (isGfgAccepted(data)) {
-          triggerDebouncedDispatch(getTitleSlug());
+          triggerDebouncedDispatch(getTitleSlug(), extractGfgSubmissionId(data));
         }
       } catch (e) {}
     });

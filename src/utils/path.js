@@ -90,24 +90,62 @@ export function sanitizePlatformUrl(rawUrl, platform) {
  * @returns {string} The file extension (e.g., 'py', 'cpp').
  */
 export function getFileExtension(lang) {
-  if (!lang) return 'txt';
+  if (!lang || typeof lang !== 'string') return 'txt';
   const l = lang.toLowerCase().trim();
-  if (l.includes('python') || l === 'py') return 'py';
-  if (l.includes('java') && !l.includes('javascript')) return 'java';
-  if (l.includes('javascript') || l === 'js') return 'js';
+  if (!l) return 'txt';
+
+  // Python & data science variants
+  if (l.includes('python') || l === 'py' || l === 'pandas' || l === 'pythondata') return 'py';
+
+  // JavaScript / TypeScript (check before Java)
   if (l.includes('typescript') || l === 'ts') return 'ts';
-  if (l.includes('c++') || l === 'cpp') return 'cpp';
+  if (l.includes('javascript') || l === 'js') return 'js';
+  if (l.includes('java')) return 'java';
+
+  // C / C++ / C#
+  if (l.includes('c++') || l === 'cpp' || l === 'cxx' || l === 'cc') return 'cpp';
+  if (l === 'c#' || l === 'csharp' || l === 'cs') return 'cs';
   if (l === 'c') return 'c';
-  if (l === 'csharp' || l === 'c#') return 'cs';
-  if (l === 'ruby') return 'rb';
+
+  // SQL dialects (MySQL, MSSQL, Oracle SQL, PostgreSQL, SQLite, PL/SQL, T-SQL)
+  if (
+    l.includes('sql') ||
+    l === 'mysql' ||
+    l === 'mssql' ||
+    l === 'oracle' ||
+    l === 'postgres' ||
+    l === 'postgresql' ||
+    l === 'sqlite'
+  ) {
+    return 'sql';
+  }
+
+  // Shell scripts
+  if (l === 'bash' || l === 'sh' || l === 'shell' || l === 'zsh') return 'sh';
+
+  // Other supported languages
+  if (l === 'ruby' || l === 'rb') return 'rb';
   if (l === 'swift') return 'swift';
   if (l === 'go' || l === 'golang') return 'go';
   if (l === 'kotlin' || l === 'kt') return 'kt';
   if (l === 'rust' || l === 'rs') return 'rs';
   if (l === 'php') return 'php';
-  if (l === 'sql') return 'sql';
-  if (l === 'scala') return 'scala';
-  return 'cpp'; // default fallback
+  if (l === 'scala' || l === 'sc') return 'scala';
+  if (l === 'dart') return 'dart';
+  if (l === 'elixir' || l === 'ex') return 'ex';
+  if (l === 'erlang' || l === 'erl') return 'erl';
+  if (l === 'perl' || l === 'pl') return 'pl';
+  if (l === 'racket' || l === 'rkt') return 'rkt';
+  if (l === 'lua') return 'lua';
+  if (l === 'haskell' || l === 'hs') return 'hs';
+  if (l === 'clojure' || l === 'clj') return 'clj';
+  if (l === 'f#' || l === 'fsharp' || l === 'fs') return 'fs';
+  if (l === 'ocaml' || l === 'ml') return 'ml';
+  if (l === 'groovy') return 'groovy';
+  if (l === 'r') return 'r';
+  if (l === 'objective-c' || l === 'objectivec' || l === 'objc') return 'm';
+
+  return 'txt';
 }
 
 /**
@@ -142,11 +180,12 @@ export function getFolderCategory(platform, difficulty) {
  * @param {string} difficulty - Problem difficulty.
  * @param {string} title - Problem title.
  * @param {string} lang - Programming language.
+ * @param {string} [slug] - Optional fallback slug if title sanitizes to empty.
  * @returns {string} Formatted relative repository file path.
  */
-export function getSyncPath(platform, difficulty, title, lang) {
+export function getSyncPath(platform, difficulty, title, lang, slug = '') {
   let problemNumber = '0';
-  let cleanTitle = title.trim();
+  let cleanTitle = (title || '').trim();
   const numMatch = cleanTitle.match(/^(\d+)[\.\s]+(.*)$/);
   if (numMatch) {
     problemNumber = numMatch[1];
@@ -154,20 +193,112 @@ export function getSyncPath(platform, difficulty, title, lang) {
   }
 
   // Convert clean title to PascalCase / CamelCase (no underscores or special characters)
-  const camelCaseTitle = cleanTitle
+  let camelCaseTitle = cleanTitle
     .replace(/[^a-zA-Z0-9\s-_]/g, '')
     .split(/[\s-_]+/)
+    .filter(Boolean)
     .map(word => word.charAt(0).toUpperCase() + word.slice(1))
     .join('');
+
+  if (!camelCaseTitle && slug) {
+    camelCaseTitle = slug
+      .replace(/[^a-zA-Z0-9\s-_]/g, '')
+      .split(/[\s-_]+/)
+      .filter(Boolean)
+      .map(word => word.charAt(0).toUpperCase() + word.slice(1))
+      .join('');
+  }
+  if (!camelCaseTitle) {
+    camelCaseTitle = 'Solution';
+  }
 
   const extension = getFileExtension(lang);
   const filename = `${problemNumber}_${camelCaseTitle}.${extension}`;
   const category = getFolderCategory(platform, difficulty);
   
   // Normalize platform casing for path consistency
-  const platformFolder = platform.toLowerCase() === 'leetcode' ? 'LeetCode' : 'GFG';
+  const platformFolder = (platform || '').toLowerCase() === 'leetcode' ? 'LeetCode' : 'GFG';
   
   return `${platformFolder}/${category}/${filename}`;
+}
+
+/**
+ * Resolves the effective repository path for a SolvedProblem payload.
+ *
+ * @param {import('../models/types.js').SolvedProblem} solvedProblem
+ * @returns {string}
+ */
+export function resolveItemRepoPath(solvedProblem) {
+  if (!solvedProblem) return '';
+  return (
+    sanitizeRepoFilePath(solvedProblem.customPath) ||
+    getSyncPath(
+      solvedProblem.platform,
+      solvedProblem.difficulty,
+      solvedProblem.title,
+      solvedProblem.language,
+      solvedProblem.slug
+    )
+  );
+}
+
+/**
+ * Checks whether a target destination path collides with a different problem already in the sync queue.
+ *
+ * @param {Array<import('../models/types.js').QueueItem>} syncQueue
+ * @param {string} targetPath
+ * @param {string} currentItemId
+ * @returns {import('../models/types.js').QueueItem | null} The conflicting queue item, or null if none.
+ */
+export function findDestinationPathConflict(syncQueue, targetPath, currentItemId) {
+  const normalizedTarget = sanitizeRepoFilePath(targetPath).toLowerCase();
+  if (!normalizedTarget || !Array.isArray(syncQueue)) return null;
+
+  for (const item of syncQueue) {
+    if (!item || !item.payload || item.id === currentItemId) continue;
+    const existingPath = resolveItemRepoPath(item.payload).toLowerCase();
+    if (existingPath && existingPath === normalizedTarget) {
+      return item;
+    }
+  }
+  return null;
+}
+
+/**
+ * Appends a sanitized problem slug to a repository file path before the extension
+ * to avoid overwriting a different problem at the same destination path.
+ *
+ * @param {string} filePath
+ * @param {string} slug
+ * @returns {string}
+ */
+export function disambiguateRepoFilePath(filePath, slug) {
+  const safePath = sanitizeRepoFilePath(filePath);
+  if (!safePath) return '';
+
+  const safeSlug = (slug || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9-_]/g, '')
+    .slice(0, 60) || 'alt';
+
+  const lastSlash = safePath.lastIndexOf('/');
+  const dir = lastSlash !== -1 ? safePath.slice(0, lastSlash + 1) : '';
+  const filename = lastSlash !== -1 ? safePath.slice(lastSlash + 1) : safePath;
+  const lastDot = filename.lastIndexOf('.');
+
+  if (lastDot > 0) {
+    const base = filename.slice(0, lastDot);
+    const ext = filename.slice(lastDot);
+    if (base.toLowerCase().endsWith(`_${safeSlug.toLowerCase()}`)) {
+      return safePath;
+    }
+    return `${dir}${base}_${safeSlug}${ext}`;
+  }
+
+  if (filename.toLowerCase().endsWith(`_${safeSlug.toLowerCase()}`)) {
+    return safePath;
+  }
+  return `${dir}${filename}_${safeSlug}`;
 }
 
 /**

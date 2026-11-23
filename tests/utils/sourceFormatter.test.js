@@ -109,6 +109,18 @@ describe('sourceFormatter.js utility tests', () => {
 
       const php = formatSourceCode({ ...base, language: 'php', code: '<?php\necho 1;' });
       expect(php).toMatch(/^<\?php\n\/\*\*/);
+
+      const bash = formatSourceCode({ ...base, language: 'Bash', code: 'echo hi' });
+      expect(bash).toMatch(/^# Problem Link/);
+      expect(bash).not.toContain('bits/stdc++.h');
+
+      const mysql = formatSourceCode({ ...base, language: 'MySQL', code: 'SELECT 1;' });
+      expect(mysql).toMatch(/^-- Problem Link/);
+      expect(mysql).not.toContain('bits/stdc++.h');
+
+      const unknown = formatSourceCode({ ...base, language: 'SomeNewLang', code: 'fn main() {}' });
+      expect(unknown).not.toContain('bits/stdc++.h');
+      expect(unknown).not.toContain('using namespace std;');
     });
 
     it('should sanitize comment-closing sequences and newlines in header metadata', () => {

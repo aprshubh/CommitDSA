@@ -212,6 +212,13 @@
             <input type="text" id="github-repo" class="field-input full" placeholder="owner/repo (e.g., aprshubh/DSA)" autocomplete="off" aria-describedby="github-repo-error" />
             <span class="field-error" id="github-repo-error" role="alert"></span>
           </div>
+          <div class="field-row">
+            <label class="field-lbl" for="sync-mode">Sync Mode</label>
+            <select id="sync-mode" class="field-input full" aria-label="GitHub Sync Mode">
+              <option value="manual">Manual (Confirm before push)</option>
+              <option value="auto">Automatic (Push on accept)</option>
+            </select>
+          </div>
           <button type="button" class="save-btn" id="save-config-btn">Save Configuration</button>
           <div class="status-msg" id="settings-status" style="display:none;" role="status" aria-live="polite"></div>
         </div>

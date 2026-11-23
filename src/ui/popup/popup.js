@@ -557,12 +557,23 @@ function updateBacklogPanel() {
     const pendingCount = queue.filter(item =>
       item.status === 'pending' || (item.status === 'failed' && item.retryable)
     ).length;
+    const failedCount = queue.filter(item =>
+      item.status === 'failed' && !item.retryable
+    ).length;
 
-    if (pendingCount > 0) {
+    if (pendingCount > 0 || failedCount > 0) {
       panel.style.display = 'flex';
-      text.textContent = `Sync ${pendingCount} Backlog Solution${pendingCount > 1 ? 's' : ''}`;
+      btn.dataset.hasFailed = failedCount > 0 ? 'true' : 'false';
+      if (failedCount > 0 && pendingCount > 0) {
+        text.textContent = `Retry ${failedCount} Failed & Sync ${pendingCount} Pending`;
+      } else if (failedCount > 0) {
+        text.textContent = `Retry ${failedCount} Failed Solution${failedCount > 1 ? 's' : ''}`;
+      } else {
+        text.textContent = `Sync ${pendingCount} Backlog Solution${pendingCount > 1 ? 's' : ''}`;
+      }
       btn.disabled = false;
     } else {
+      btn.dataset.hasFailed = 'false';
       panel.style.display = 'none';
     }
   });
@@ -575,10 +586,13 @@ function initBacklogSync() {
 
   btn.addEventListener('click', () => {
     btn.disabled = true;
-    text.textContent = 'Syncing Backlog...';
+    const hasFailed = btn.dataset.hasFailed === 'true';
+    text.textContent = hasFailed ? 'Retrying Failed...' : 'Syncing Backlog...';
 
-    chrome.runtime.sendMessage({ type: 'FORCE_RUN_QUEUE' }, () => {
+    const messageType = hasFailed ? 'RETRY_FAILED_QUEUE' : 'FORCE_RUN_QUEUE';
+    chrome.runtime.sendMessage({ type: messageType }, () => {
       setTimeout(() => {
+        updateBacklogPanel();
         loadDashboard(false);
       }, 1500);
     });
@@ -767,10 +781,11 @@ function clearFieldErrors() {
 
 function getFormSnapshot() {
   return JSON.stringify({
-    token: (document.getElementById('github-token')?.value || '').trim(),
-    repo:  (document.getElementById('github-repo')?.value  || '').trim(),
-    gfg:   (document.getElementById('gfg-handle')?.value   || '').trim(),
-    lc:    (document.getElementById('lc-handle')?.value    || '').trim(),
+    token:    (document.getElementById('github-token')?.value || '').trim(),
+    repo:     (document.getElementById('github-repo')?.value  || '').trim(),
+    syncMode: document.getElementById('sync-mode')?.value     || 'manual',
+    gfg:      (document.getElementById('gfg-handle')?.value   || '').trim(),
+    lc:       (document.getElementById('lc-handle')?.value    || '').trim(),
   });
 }
 
@@ -854,11 +869,12 @@ function showInlineConfirm(targetElement, message, onConfirm) {
 }
 
 function loadSettingsValues() {
-  chrome.storage.local.get(['githubToken', 'githubRepo', 'gfg_username', 'leetcode_username', 'leetcode_solvedStats'], (data) => {
-    const tokenEl = document.getElementById('github-token');
-    const repoEl  = document.getElementById('github-repo');
-    const gfgEl   = document.getElementById('gfg-handle');
-    const lcEl    = document.getElementById('lc-handle');
+  chrome.storage.local.get(['githubToken', 'githubRepo', 'syncMode', 'gfg_username', 'leetcode_username', 'leetcode_solvedStats'], (data) => {
+    const tokenEl    = document.getElementById('github-token');
+    const repoEl     = document.getElementById('github-repo');
+    const syncModeEl = document.getElementById('sync-mode');
+    const gfgEl      = document.getElementById('gfg-handle');
+    const lcEl       = document.getElementById('lc-handle');
 
     hasStoredToken = !!(data.githubToken && data.githubToken.trim().length > 0);
     if (tokenEl) {
@@ -867,11 +883,12 @@ function loadSettingsValues() {
         ? '•••••••• (Saved — paste new to replace)'
         : 'github_pat_... or ghp_...';
     }
-    if (repoEl)  repoEl.value  = data.githubRepo  || '';
-    if (gfgEl)   gfgEl.value   = data.gfg_username || '';
+    if (repoEl)     repoEl.value     = data.githubRepo || '';
+    if (syncModeEl) syncModeEl.value = data.syncMode === 'auto' ? 'auto' : 'manual';
+    if (gfgEl)      gfgEl.value      = data.gfg_username || '';
 
     const autoLcUser = data.leetcode_solvedStats ? data.leetcode_solvedStats.username : '';
-    if (lcEl)    lcEl.value    = data.leetcode_username || autoLcUser || '';
+    if (lcEl)       lcEl.value       = data.leetcode_username || autoLcUser || '';
 
     initialSettingsSnap = getFormSnapshot();
     updateSaveDirtyState();
@@ -928,38 +945,51 @@ function saveSettings() {
     }
   });
 
-  const hasTokenAfterSave = Boolean(enteredToken || hasStoredToken);
-  const updates = {
-    githubRepo:        repo,
-    gfg_username:      gfgHandle,
-    leetcode_username: lcHandle,
-    syncMode:          'manual',
-    githubEnabled:     Boolean(hasTokenAfterSave && repo),
-    enabledPlatforms,
-  };
-  if (enteredToken) {
-    updates.githubToken = enteredToken;
-  }
+  const rawSyncMode = document.getElementById('sync-mode')?.value;
+  const syncMode = rawSyncMode === 'auto' ? 'auto' : 'manual';
 
-  chrome.storage.local.set(updates, () => {
+  chrome.storage.local.get(['githubToken', 'githubRepo', 'githubEnabled'], (stored) => {
+    const wasConfigured = Boolean((stored.githubToken || '').trim() && (stored.githubRepo || '').trim());
+    const hasTokenAfterSave = Boolean(enteredToken || (stored.githubToken || '').trim() || hasStoredToken);
+    const isConfiguredAfterSave = Boolean(hasTokenAfterSave && repo);
+
+    // Preserve explicit user toggle state when already configured; auto-enable only on first-time setup
+    const nextGithubEnabled = !isConfiguredAfterSave
+      ? false
+      : (wasConfigured ? Boolean(stored.githubEnabled) : true);
+
+    const updates = {
+      githubRepo:        repo,
+      gfg_username:      gfgHandle,
+      leetcode_username: lcHandle,
+      syncMode,
+      githubEnabled:     nextGithubEnabled,
+      enabledPlatforms,
+    };
     if (enteredToken) {
-      hasStoredToken = true;
-      const tokenEl = document.getElementById('github-token');
-      if (tokenEl) {
-        tokenEl.value = '';
-        tokenEl.placeholder = '•••••••• (Saved — paste new to replace)';
-      }
+      updates.githubToken = enteredToken;
     }
-    initialSettingsSnap = getFormSnapshot();
-    updateSaveDirtyState();
-    showSettingsStatus('Configuration Saved!', 'success');
 
-    const pushToggle = document.getElementById('push-toggle');
-    if (pushToggle) pushToggle.checked = Boolean(hasTokenAfterSave && repo);
+    chrome.storage.local.set(updates, () => {
+      if (enteredToken) {
+        hasStoredToken = true;
+        const tokenEl = document.getElementById('github-token');
+        if (tokenEl) {
+          tokenEl.value = '';
+          tokenEl.placeholder = '•••••••• (Saved — paste new to replace)';
+        }
+      }
+      initialSettingsSnap = getFormSnapshot();
+      updateSaveDirtyState();
+      showSettingsStatus('Configuration Saved!', 'success');
 
-    buildTabs();
-    updateGitHubButtonsState();
-    updateGitHubStatus();
+      const pushToggle = document.getElementById('push-toggle');
+      if (pushToggle) pushToggle.checked = nextGithubEnabled;
+
+      buildTabs();
+      updateGitHubButtonsState();
+      updateGitHubStatus();
+    });
   });
 }
 
@@ -1009,6 +1039,14 @@ document.addEventListener('DOMContentLoaded', () => {
       if (id === 'github-token') setFieldError('github-token', 'github-token-error', '');
       if (id === 'github-repo')  setFieldError('github-repo', 'github-repo-error', '');
       updateSaveDirtyState();
+    });
+  });
+
+  document.getElementById('sync-mode')?.addEventListener('change', updateSaveDirtyState);
+
+  window.addEventListener('online', () => {
+    chrome.runtime.sendMessage({ type: 'NETWORK_ONLINE' }, () => {
+      void chrome.runtime.lastError;
     });
   });
 
