@@ -132,7 +132,7 @@
     window.postMessage({
       type: 'CODESYNC_SUBMISSION_ACCEPTED',
       payload: problemPayload
-    }, '*');
+    }, window.location.origin);
   }
 
   // ─── Request Interceptor ───────────────────────────────────────────────────
@@ -179,14 +179,17 @@
         if (checkId && /^\d+$/.test(checkId)) {
           const clone = response.clone();
           const data = await clone.json();
-          if (data && (data.status_msg === 'Accepted' || data.status_code === 10 || data.state === 'SUCCESS')) {
+          if (data && (data.status_msg === 'Accepted' || data.status_code === 10)) {
             const slug = getTitleSlug();
-            const meta = {
-              runtime: data.status_runtime || '',
-              memory: data.status_memory || '',
-              submissionId: checkId
-            };
-            dispatchSolvedSubmission(slug, meta);
+            if (!window._pendingLcSyncJobs[slug] || Date.now() - window._pendingLcSyncJobs[slug] > 5000) {
+              window._pendingLcSyncJobs[slug] = Date.now();
+              const meta = {
+                runtime: data.status_runtime || '',
+                memory: data.status_memory || '',
+                submissionId: checkId
+              };
+              dispatchSolvedSubmission(slug, meta);
+            }
           }
         }
       } catch (e) {}

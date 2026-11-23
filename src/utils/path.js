@@ -22,6 +22,68 @@ export function cleanRepoPath(repo) {
 }
 
 /**
+ * Strictly validates a GitHub repository identifier ('owner/repo').
+ * Rejects path traversal ('.', '..'), query/fragment chars, and invalid owner/repo names.
+ *
+ * @param {string} repo
+ * @returns {boolean}
+ */
+export function isValidRepoPath(repo) {
+  if (!repo || typeof repo !== 'string') return false;
+  const parts = repo.split('/');
+  if (parts.length !== 2) return false;
+  const [owner, name] = parts;
+  if (!/^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/.test(owner)) return false;
+  if (!/^[a-zA-Z0-9._-]{1,100}$/.test(name)) return false;
+  if (name === '.' || name === '..') return false;
+  return true;
+}
+
+const ALLOWED_PLATFORM_HOSTS = {
+  leetcode: ['leetcode.com'],
+  gfg: ['geeksforgeeks.org']
+};
+
+/**
+ * Validates and normalizes a platform problem URL.
+ * Enforces HTTPS and an allowlisted hostname for the given platform.
+ *
+ * @param {string} rawUrl - Absolute or relative problem URL.
+ * @param {string} platform - Platform identifier ('leetcode' or 'gfg').
+ * @returns {string} Safe normalized HTTPS URL, or empty string if invalid.
+ */
+export function sanitizePlatformUrl(rawUrl, platform) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  const normalizedPlatform = (platform || '').toLowerCase().trim();
+  const allowedHosts = ALLOWED_PLATFORM_HOSTS[normalizedPlatform];
+  if (!allowedHosts) return '';
+
+  const baseOrigin = normalizedPlatform === 'leetcode'
+    ? 'https://leetcode.com'
+    : 'https://www.geeksforgeeks.org';
+
+  try {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) return '';
+    // Reject protocol-relative URLs (e.g. //evil.com)
+    if (trimmed.startsWith('//')) return '';
+    const parsed = trimmed.startsWith('/')
+      ? new URL(trimmed, baseOrigin)
+      : new URL(trimmed);
+
+    if (parsed.protocol !== 'https:') return '';
+    const host = parsed.hostname.toLowerCase();
+    const isAllowed = allowedHosts.some(
+      (allowed) => host === allowed || host.endsWith(`.${allowed}`)
+    );
+    if (!isAllowed) return '';
+    return parsed.toString();
+  } catch (e) {
+    return '';
+  }
+}
+
+/**
  * Determines the appropriate file extension based on the programming language name.
  * 
  * @param {string} lang - The programming language name (e.g., 'python3', 'cpp').
@@ -106,6 +168,40 @@ export function getSyncPath(platform, difficulty, title, lang) {
   const platformFolder = platform.toLowerCase() === 'leetcode' ? 'LeetCode' : 'GFG';
   
   return `${platformFolder}/${category}/${filename}`;
+}
+
+/**
+ * Sanitizes a user-provided relative repository file path.
+ * Strips leading/trailing slashes, backslashes, rejects path traversal ('..'),
+ * hidden/dot-prefixed segments (e.g. '.github', '.git', '.env'), and control chars.
+ *
+ * @param {string} rawPath - Raw path string.
+ * @returns {string} Clean relative path, or empty string if invalid.
+ */
+export function sanitizeRepoFilePath(rawPath) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  if (/[\x00-\x1f\x7f]/.test(rawPath)) return '';
+  const normalized = rawPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!normalized || normalized.length > 255) return '';
+  const segments = normalized.split('/').filter(Boolean);
+  if (segments.length === 0 || segments.some(seg => seg === '.' || seg === '..' || seg.startsWith('.'))) {
+    return '';
+  }
+  return segments.join('/');
+}
+
+/**
+ * Encodes each segment of a relative repository path for safe use in URLs and Markdown links.
+ *
+ * @param {string} filePath - Clean relative repository path.
+ * @returns {string} URL-safe encoded path preserving '/' separators.
+ */
+export function encodeRepoFilePath(filePath) {
+  if (!filePath || typeof filePath !== 'string') return '';
+  return filePath
+    .split('/')
+    .map(segment => encodeURIComponent(segment))
+    .join('/');
 }
 
 /**

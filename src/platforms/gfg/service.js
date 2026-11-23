@@ -1,7 +1,7 @@
 // @ts-check
 
 import { StorageService } from '../../services/StorageService.js';
-import { getActiveDateString } from '../../utils/path.js';
+import { getActiveDateString, sanitizePlatformUrl } from '../../utils/path.js';
 import { Logger } from '../../utils/Logger.js';
 
 const log = Logger.prototype.child ? new Logger().child('GfgService') : new Logger('GfgService');
@@ -30,12 +30,13 @@ export const GfgService = {
             }
           } catch (e) {}
 
+          const safeLink = sanitizePlatformUrl(data.problem_url, 'gfg');
           const todayQuestion = {
             date: getActiveDateString('gfg'),
             title: data.problem_name,
             titleSlug: titleSlug,
             difficulty: data.difficulty || 'Medium',
-            link: data.problem_url
+            link: safeLink || `https://www.geeksforgeeks.org/problems/${encodeURIComponent(titleSlug)}/1`
           };
 
           const storageData = await StorageService.get(['gfg_completedDates']);
@@ -71,14 +72,20 @@ export const GfgService = {
     try {
       const existingData = await StorageService.get(['gfg_solvedStats', 'gfg_username']);
       const local = existingData.gfg_solvedStats || {};
-      const activeUsername = username || existingData.gfg_username || local.username || null;
+      const activeUsername = (username || existingData.gfg_username || local.username || '').trim();
 
-      if (!activeUsername) {
-        log.warn('GFG Username not found. Please visit GeeksForGeeks while logged in to sync.');
+      if (!activeUsername || !/^[a-zA-Z0-9._-]{1,64}$/.test(activeUsername)) {
+        log.warn('GFG Username not found or invalid. Please configure a valid handle in Settings.');
         return null;
       }
 
-      let easy = 0, medium = 0, hard = 0, basic = 0, totalSolved = 0, score = 0, rank = 0;
+      let easy = local.easy || 0;
+      let medium = local.medium || 0;
+      let hard = local.hard || 0;
+      let basic = local.basic || 0;
+      let totalSolved = local.total || 0;
+      let score = local.score || 0;
+      let rank = local.rank || 0;
       let apiSuccess = false;
 
       // 1. Scraping profile for score and rank

@@ -20,8 +20,8 @@ Thumbs.db
 *.sln
 *.sw?
 
-# Assets directory
-assets/
+# Root assets directory (keep src/assets/ tracked for extension icons)
+/assets/
 
 # Node dependencies
 node_modules/

@@ -4,15 +4,16 @@
  * @fileoverview Main content script for CommitDSA.
  * Runs in the ISOLATED world on coding platform pages.
  * Listens to submission accepted events from the page context (MAIN world),
- * displays the manual sync confirmation modal, and relays messages to the background worker.
+ * displays the manual sync confirmation modal inside a Shadow DOM, and relays messages to the background worker.
  */
-
-
 
 const ALLOWED_PLATFORM_ORIGINS = {
   leetcode: ['leetcode.com'],
   gfg: ['geeksforgeeks.org']
 };
+
+/** @type {string | null} */
+let cachedModalCss = null;
 
 function safeString(value, maxLength) {
   if (typeof value !== 'string') return '';
@@ -73,77 +74,155 @@ function normalizeAcceptedSubmission(rawProblem) {
 }
 
 /**
- * Renders the in-page confirmation modal prompting manual solution upload.
- * 
+ * Loads the modal stylesheet text once so Shadow DOM renders with zero FOUC.
+ * @returns {Promise<string>}
+ */
+async function loadModalStyles() {
+  if (cachedModalCss !== null) return cachedModalCss;
+  try {
+    const res = await fetch(chrome.runtime.getURL('content/content.css'));
+    if (res.ok) {
+      cachedModalCss = await res.text();
+      return cachedModalCss;
+    }
+  } catch (e) {
+    // Fallback to <link> inside shadow root if fetch fails
+  }
+  return '';
+}
+
+/**
+ * Reads active theme preference before mounting to prevent dark/light flash.
+ * @returns {Promise<string>}
+ */
+function getActiveTheme() {
+  return new Promise((resolve) => {
+    chrome.storage.local.get(['theme'], (res) => {
+      resolve(res && res.theme ? res.theme : 'light');
+    });
+  });
+}
+
+/**
+ * Renders the in-page confirmation modal prompting manual solution upload inside an isolated Shadow DOM.
+ *
  * @param {import('../models/types.js').SolvedProblem} solvedProblem
  */
-const showManualSyncModal = (solvedProblem) => {
-  if (document.getElementById('algosync-manual-modal')) return;
+const showManualSyncModal = async (solvedProblem) => {
+  if (document.getElementById('algosync-manual-modal-host')) return;
+
+  const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const [activeTheme, cssText] = await Promise.all([getActiveTheme(), loadModalStyles()]);
+
+  // Re-check in case another modal opened while awaiting storage/CSS
+  if (document.getElementById('algosync-manual-modal-host')) return;
+
+  const host = document.createElement('div');
+  host.id = 'algosync-manual-modal-host';
+  const shadow = host.attachShadow({ mode: 'closed' });
+
+  if (cssText) {
+    const styleEl = document.createElement('style');
+    styleEl.textContent = cssText;
+    shadow.appendChild(styleEl);
+  } else {
+    const linkEl = document.createElement('link');
+    linkEl.rel = 'stylesheet';
+    linkEl.href = chrome.runtime.getURL('content/content.css');
+    shadow.appendChild(linkEl);
+  }
 
   const modal = document.createElement('div');
   modal.id = 'algosync-manual-modal';
-  modal.className = 'algosync-modal-overlay';
-
-  // Fetch theme preference dynamically from extension storage
-  chrome.storage.local.get(['theme'], (res) => {
-    const activeTheme = res.theme || 'light';
-    modal.classList.add(`theme-${activeTheme}`);
-  });
+  modal.className = `algosync-modal-overlay theme-${activeTheme}`;
 
   const card = document.createElement('div');
   card.className = 'algosync-modal-card';
+  card.setAttribute('role', 'dialog');
+  card.setAttribute('aria-modal', 'false');
+  card.setAttribute('aria-labelledby', 'algosync-modal-title');
 
+  // Header with CommitDSA branding + close button
+  const headerEl = document.createElement('div');
+  headerEl.className = 'algosync-modal-header';
+
+  const logoArea = document.createElement('div');
+  logoArea.className = 'modal-logo-area';
+
+  const logoDot = document.createElement('span');
+  logoDot.className = 'modal-logo-dot';
+  logoDot.setAttribute('aria-hidden', 'true');
+
+  const logoTitle = document.createElement('h3');
+  logoTitle.id = 'algosync-modal-title';
+  logoTitle.className = 'algosync-modal-logo';
+  logoTitle.textContent = 'CommitDSA';
+
+  logoArea.appendChild(logoDot);
+  logoArea.appendChild(logoTitle);
+
+  const closeIconBtn = document.createElement('button');
+  closeIconBtn.type = 'button';
+  closeIconBtn.className = 'modal-close-icon';
+  closeIconBtn.setAttribute('aria-label', 'Dismiss sync prompt');
+  closeIconBtn.title = 'Dismiss (Esc)';
+  closeIconBtn.innerHTML = '<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>';
+
+  headerEl.appendChild(logoArea);
+  headerEl.appendChild(closeIconBtn);
+
+  // Body
   const bodyEl = document.createElement('div');
   bodyEl.className = 'algosync-modal-body';
-  
-  // Title (Difficulty) in old style
+
   const probInfo = document.createElement('p');
   probInfo.className = 'problem-info';
-  
+
   const titleSpan = document.createElement('span');
   titleSpan.className = 'modal-prob-title';
   titleSpan.textContent = solvedProblem.title;
-  
+
   const diffSpan = document.createElement('span');
   const normalizedDiff = solvedProblem.difficulty.toLowerCase().trim();
   diffSpan.className = `diff-text ${normalizedDiff}`;
   diffSpan.textContent = solvedProblem.difficulty.toUpperCase();
-  
+
   probInfo.appendChild(titleSpan);
   probInfo.appendChild(diffSpan);
 
-  // Platform and Repo info in old style
   const targetInfo = document.createElement('p');
   targetInfo.className = 'target-info';
-  
+
   const platText = document.createElement('span');
   const normalizedPlat = solvedProblem.platform.toLowerCase().trim();
   platText.className = `plat-text ${normalizedPlat}`;
   platText.textContent = solvedProblem.platform.toUpperCase();
-  
+
   const repoText = document.createElement('span');
   repoText.id = 'modal-repo-path';
   repoText.className = 'repo-text';
   repoText.textContent = 'Loading...';
-  
+
   targetInfo.appendChild(platText);
-  targetInfo.appendChild(document.createTextNode(' | '));
+  targetInfo.appendChild(document.createTextNode(' · '));
   targetInfo.appendChild(repoText);
 
-  // Path container (Editable folder destination)
+  // Editable destination path
   const pathRow = document.createElement('div');
   pathRow.className = 'path-row';
 
   const pathLabel = document.createElement('label');
   pathLabel.className = 'path-label';
-  pathLabel.textContent = 'DESTINATION PATH (EDITABLE)';
+  pathLabel.htmlFor = 'algosync-path-input';
+  pathLabel.textContent = 'Destination Path (Editable)';
 
   const pathInputContainer = document.createElement('div');
   pathInputContainer.className = 'path-input-container';
 
   const folderIcon = document.createElement('span');
   folderIcon.className = 'path-folder-icon';
-  folderIcon.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" style="opacity: 0.85; color: var(--accent); flex-shrink: 0; display: block;"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
+  folderIcon.setAttribute('aria-hidden', 'true');
+  folderIcon.innerHTML = '<svg aria-hidden="true" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>';
 
   const pathInput = document.createElement('input');
   pathInput.type = 'text';
@@ -158,6 +237,8 @@ const showManualSyncModal = (solvedProblem) => {
 
   const statusEl = document.createElement('p');
   statusEl.className = 'modal-status-msg';
+  statusEl.setAttribute('role', 'status');
+  statusEl.setAttribute('aria-live', 'polite');
   statusEl.style.display = 'none';
 
   bodyEl.appendChild(probInfo);
@@ -165,15 +246,18 @@ const showManualSyncModal = (solvedProblem) => {
   bodyEl.appendChild(pathRow);
   bodyEl.appendChild(statusEl);
 
+  // Footer
   const footerEl = document.createElement('div');
   footerEl.className = 'algosync-modal-footer';
 
   const cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
   cancelBtn.className = 'modal-btn cancel-btn';
   cancelBtn.id = 'algosync-cancel-btn';
   cancelBtn.textContent = 'Dismiss';
 
   const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
   confirmBtn.className = 'modal-btn confirm-btn';
   confirmBtn.id = 'algosync-confirm-btn';
   confirmBtn.textContent = 'Push to GitHub';
@@ -181,73 +265,102 @@ const showManualSyncModal = (solvedProblem) => {
   footerEl.appendChild(cancelBtn);
   footerEl.appendChild(confirmBtn);
 
+  card.appendChild(headerEl);
   card.appendChild(bodyEl);
   card.appendChild(footerEl);
   modal.appendChild(card);
-  document.body.appendChild(modal);
+  shadow.appendChild(modal);
+  document.body.appendChild(host);
 
   // Retrieve current repository setting from background
   chrome.runtime.sendMessage({ type: 'GET_REPO_INFO' }, (repoPath) => {
     const cleaned = (repoPath || '').replace('https://github.com/', '').replace(/\/$/, '');
-    if (repoText) {
-      repoText.textContent = cleaned || 'Not Configured';
-    }
+    repoText.textContent = cleaned || 'Not Configured';
   });
 
   // Calculate and retrieve default sync path from background
   chrome.runtime.sendMessage({ type: 'GET_SYNC_PATH', data: solvedProblem }, (syncPath) => {
-    const inputEl = document.getElementById('algosync-path-input');
-    if (inputEl) {
-      inputEl.value = syncPath || '';
-    }
+    pathInput.value = syncPath || '';
   });
 
   // Fade-in animation
-  setTimeout(() => {
+  requestAnimationFrame(() => {
     modal.classList.add('show');
-  }, 50);
+    confirmBtn.focus({ preventScroll: true });
+  });
 
-  const closeModal = () => {
-    modal.classList.remove('show');
-    modal.classList.add('hide');
-    setTimeout(() => {
-      modal.remove();
-    }, 450);
+  let closed = false;
+  const onKeyDown = (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeModal();
+    }
   };
 
-  cancelBtn.addEventListener('click', closeModal);
-  confirmBtn.addEventListener('click', () => {
+  const closeModal = () => {
+    if (closed) return;
+    closed = true;
+    document.removeEventListener('keydown', onKeyDown, true);
+    modal.classList.remove('show');
+    modal.classList.add('hide');
+
+    const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    setTimeout(() => {
+      host.remove();
+      if (previouslyFocused && document.contains(previouslyFocused)) {
+        previouslyFocused.focus({ preventScroll: true });
+      }
+    }, reducedMotion ? 0 : 300);
+  };
+
+  const submitPush = () => {
+    if (confirmBtn.disabled) return;
     confirmBtn.disabled = true;
     confirmBtn.textContent = 'Pushing...';
     statusEl.style.display = 'none';
     statusEl.className = 'modal-status-msg';
 
-    const inputEl = document.getElementById('algosync-path-input');
-    const customPath = inputEl ? inputEl.value.trim() : '';
+    const customPath = pathInput.value.trim();
     const payload = {
       ...solvedProblem,
       customPath: customPath || undefined
     };
 
-    // Dispatch commit to queue service in the background page
     chrome.runtime.sendMessage({
       type: 'COMMIT_SUBMISSION',
       data: payload
     }, (res) => {
-      if (res && res.success) {
-        confirmBtn.textContent = 'Success! ✓';
-        confirmBtn.style.backgroundColor = '#10b981';
+      if (!chrome.runtime.lastError && res && res.success) {
+        confirmBtn.textContent = res.queued ? 'Queued ✓' : 'Pushed ✓';
+        confirmBtn.classList.add('pushed');
         setTimeout(closeModal, 1200);
       } else {
         confirmBtn.disabled = false;
         confirmBtn.textContent = 'Push to GitHub';
-        confirmBtn.style.backgroundColor = '';
-        
+        confirmBtn.classList.remove('pushed');
+
         statusEl.className = 'modal-status-msg error-state';
-        statusEl.textContent = (res && res.error) ? `Error: ${res.error}` : 'Failed to push. Try again.';
+        statusEl.setAttribute('role', 'alert');
+        const errMsg = chrome.runtime.lastError?.message || (res && res.error);
+        statusEl.textContent = errMsg ? `Error: ${errMsg}` : 'Failed to push. Try again.';
         statusEl.style.display = 'block';
       }
     });
+  };
+
+  document.addEventListener('keydown', onKeyDown, true);
+  closeIconBtn.addEventListener('click', closeModal);
+  cancelBtn.addEventListener('click', closeModal);
+  confirmBtn.addEventListener('click', (e) => {
+    if (!e.isTrusted) return;
+    submitPush();
+  });
+  pathInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!e.isTrusted) return;
+      submitPush();
+    }
   });
 };
 

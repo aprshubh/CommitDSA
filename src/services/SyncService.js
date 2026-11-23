@@ -2,9 +2,66 @@
 
 import { NetworkError, InvalidTokenError, RepoNotFoundError, RateLimitError } from '../utils/errors.js';
 import { Logger } from '../utils/Logger.js';
-import { getSyncPath } from '../utils/path.js';
+import {
+  getSyncPath,
+  sanitizeRepoFilePath,
+  encodeRepoFilePath,
+  isValidRepoPath,
+  sanitizePlatformUrl
+} from '../utils/path.js';
 
 const log = new Logger('SyncService');
+
+/**
+ * Escapes untrusted text for safe inclusion inside Markdown table cells and link labels.
+ * @param {string} value
+ * @returns {string}
+ */
+function escapeMarkdownText(value) {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
+    .replace(/([\\|\[\]<>])/g, '\\$1')
+    .trim();
+}
+
+/**
+ * Encodes parentheses in URLs so they cannot break out of Markdown [label](url) links.
+ * @param {string} url
+ * @returns {string}
+ */
+function escapeMarkdownUrl(url) {
+  return url.replace(/\(/g, '%28').replace(/\)/g, '%29');
+}
+
+/**
+ * Encodes a UTF-8 string to Base64 without deprecated escape/unescape APIs.
+ * @param {string} str
+ * @returns {string}
+ */
+function encodeBase64Utf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+/**
+ * Decodes a Base64 string (including GitHub's newline-wrapped base64) to UTF-8.
+ * @param {string} base64
+ * @returns {string}
+ */
+function decodeBase64Utf8(base64) {
+  const cleanBase64 = (base64 || '').replace(/\s+/g, '');
+  const binary = atob(cleanBase64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
 
 export class SyncService {
   /**
@@ -26,13 +83,23 @@ export class SyncService {
     const { path, content, commitMessage } = payload;
     const { githubToken, githubRepo, githubBranch = 'main' } = config;
 
+    if (!isValidRepoPath(githubRepo)) {
+      throw new RepoNotFoundError(`Invalid GitHub repository format: "${githubRepo}"`);
+    }
+
+    const safePath = sanitizeRepoFilePath(path);
+    if (!safePath) {
+      throw new Error(`Invalid repository file path: "${path}"`);
+    }
+
+    const encodedPath = encodeRepoFilePath(safePath);
     const authHeader = `token ${githubToken}`;
-    const baseUrl = `https://api.github.com/repos/${githubRepo}/contents/${path}`;
+    const baseUrl = `https://api.github.com/repos/${githubRepo}/contents/${encodedPath}`;
     
     // Add branch ref to the GET request if checking existence
     const getUrl = githubBranch ? `${baseUrl}?ref=${encodeURIComponent(githubBranch)}` : baseUrl;
 
-    log.debug(`Syncing solution to GitHub path: ${path} | Branch: ${githubBranch}`);
+    log.debug(`Syncing solution to GitHub path: ${safePath} | Branch: ${githubBranch}`);
 
     let getRes;
     try {
@@ -65,7 +132,7 @@ export class SyncService {
     // Construct the commit request body
     const body = {
       message: commitMessage,
-      content: btoa(unescape(encodeURIComponent(content))), // Unicode safe base64
+      content: encodeBase64Utf8(content),
     };
     if (sha) body.sha = sha;
     if (githubBranch) body.branch = githubBranch;
@@ -111,16 +178,33 @@ export class SyncService {
       }
     } catch (e) {}
 
-    if (status === 401 || status === 403) {
+    if (status === 401) {
+      throw new InvalidTokenError(errorMsg);
+    }
+    if (status === 403 || status === 429) {
+      const remaining = response.headers?.get?.('X-RateLimit-Remaining');
+      const retryAfter = response.headers?.get?.('Retry-After');
+      const rateLimitReset = response.headers?.get?.('X-RateLimit-Reset');
+      const isRateLimit =
+        status === 429 ||
+        remaining === '0' ||
+        Boolean(retryAfter) ||
+        /rate limit/i.test(errorMsg);
+
+      if (isRateLimit) {
+        let delaySeconds = 60;
+        if (retryAfter && !Number.isNaN(parseInt(retryAfter, 10))) {
+          delaySeconds = Math.max(1, parseInt(retryAfter, 10));
+        } else if (rateLimitReset && !Number.isNaN(parseInt(rateLimitReset, 10))) {
+          delaySeconds = Math.max(1, parseInt(rateLimitReset, 10) - Math.floor(Date.now() / 1000));
+        }
+        throw new RateLimitError(errorMsg, delaySeconds);
+      }
+
       throw new InvalidTokenError(errorMsg);
     }
     if (status === 404) {
       throw new RepoNotFoundError(errorMsg);
-    }
-    if (status === 429) {
-      const retryAfter = response.headers.get('Retry-After');
-      const delaySeconds = retryAfter ? parseInt(retryAfter, 10) : 60;
-      throw new RateLimitError(errorMsg, delaySeconds);
     }
 
     throw new Error(errorMsg);
@@ -139,6 +223,10 @@ export class SyncService {
   static async updateReadme(completedItems, config) {
     const { githubToken, githubRepo, githubBranch = 'main' } = config;
     if (!githubToken || !githubRepo) return false;
+    if (!isValidRepoPath(githubRepo)) {
+      log.warn(`Skipping README update: invalid repository format "${githubRepo}"`);
+      return false;
+    }
 
     const authHeader = `token ${githubToken}`;
     const baseUrl = `https://api.github.com/repos/${githubRepo}/contents/README.md`;
@@ -160,9 +248,13 @@ export class SyncService {
 
       if (getRes.ok) {
         const getJson = await getRes.json();
+        if (getJson.encoding === 'none' || typeof getJson.content !== 'string') {
+          log.warn('README.md is too large or has unsupported encoding; skipping portfolio update to avoid data loss.');
+          return false;
+        }
         sha = getJson.sha;
         // Decode base64 to string safely
-        existingContent = decodeURIComponent(escape(atob(getJson.content)));
+        existingContent = decodeBase64Utf8(getJson.content);
       } else if (getRes.status !== 404) {
         // Log error and proceed, don't throw to avoid breaking main sync flow
         log.warn(`Failed to fetch README.md (Status: ${getRes.status})`);
@@ -180,10 +272,11 @@ export class SyncService {
     const endMarker = '<!-- COMMITDSA_END -->';
 
     let updatedContent = '';
-    if (existingContent.includes(startMarker) && existingContent.includes(endMarker)) {
+    const startIndex = existingContent.indexOf(startMarker);
+    const endMarkerIndex = existingContent.indexOf(endMarker);
+    if (startIndex !== -1 && endMarkerIndex !== -1 && endMarkerIndex > startIndex) {
       // Replace existing content between markers
-      const startIndex = existingContent.indexOf(startMarker);
-      const endIndex = existingContent.indexOf(endMarker) + endMarker.length;
+      const endIndex = endMarkerIndex + endMarker.length;
       
       updatedContent = existingContent.substring(0, startIndex) +
                        portfolioMarkdown +
@@ -200,7 +293,7 @@ export class SyncService {
     // Push the updated README.md back to GitHub
     const body = {
       message: 'docs: update DSA portfolio README [skip ci]',
-      content: btoa(unescape(encodeURIComponent(updatedContent))),
+      content: encodeBase64Utf8(updatedContent),
     };
     if (sha) body.sha = sha;
     if (githubBranch) body.branch = githubBranch;
@@ -320,13 +413,18 @@ export class SyncService {
     sortedItems.forEach((item, index) => {
       const p = item.payload;
       const platName = p.platform.toLowerCase() === 'leetcode' ? 'LeetCode' : 'GeeksforGeeks';
-      const path = p.customPath || getSyncPath(p.platform, p.difficulty, p.title, p.language);
-      const codeLink = `[Code](./${path})`;
+      const rawPath = sanitizeRepoFilePath(p.customPath) || getSyncPath(p.platform, p.difficulty, p.title, p.language);
+      const codeLink = `[Code](./${escapeMarkdownUrl(encodeRepoFilePath(rawPath))})`;
       
-      // Escape pipe characters in problem title to avoid breaking markdown tables
-      const escapedTitle = p.title.replace(/\|/g, '\\|');
+      const escapedTitle = escapeMarkdownText(p.title);
+      const safeUrl = sanitizePlatformUrl(p.url, p.platform);
+      const problemCell = safeUrl
+        ? `[${escapedTitle}](${escapeMarkdownUrl(safeUrl)})`
+        : escapedTitle;
+      const escapedDiff = escapeMarkdownText(p.difficulty);
+      const escapedLang = escapeMarkdownText((p.language || '').toUpperCase());
       
-      md += `| ${index + 1} | [${escapedTitle}](${p.url}) | ${platName} | ${p.difficulty} | ${p.language.toUpperCase()} | ${codeLink} |\n`;
+      md += `| ${index + 1} | ${problemCell} | ${platName} | ${escapedDiff} | ${escapedLang} | ${codeLink} |\n`;
     });
 
     md += '<!-- COMMITDSA_END -->';

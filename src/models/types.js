@@ -15,6 +15,7 @@
  * @property {string} code - The accepted solution source code
  * @property {string} url - Direct link to the problem page
  * @property {number} solvedAt - Timestamp of submission acceptance
+ * @property {string} [customPath] - Optional user-specified relative repository path
  * @property {Object} [metadata] - Flexible free-form container for metadata (e.g. runtime, memory, submissionId)
  */
 

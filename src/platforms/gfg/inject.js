@@ -170,25 +170,60 @@
     window.postMessage({
       type: 'CODESYNC_SUBMISSION_ACCEPTED',
       payload: problemPayload
-    }, '*');
+    }, window.location.origin);
+  }
+
+  function hasAcceptedVerdictText(value) {
+    const text = (value || '').toString().toLowerCase();
+    if (!text) return false;
+    if (/\b(incorrect|not\s+correct|wrong|failed|error)\b/.test(text)) return false;
+    return /\b(correct|accepted)\b/.test(text);
+  }
+
+  function isGfgSubmissionEndpoint(url) {
+    if (!url || typeof url !== 'string') return false;
+    let parsed;
+    try {
+      parsed = new URL(url, window.location.origin);
+    } catch (e) {
+      return false;
+    }
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'geeksforgeeks.org' && !host.endsWith('.geeksforgeeks.org')) {
+      return false;
+    }
+    const lowerPath = parsed.pathname.toLowerCase();
+    return (
+      lowerPath.includes('/submit') ||
+      lowerPath.includes('/submission') ||
+      lowerPath.includes('/check') ||
+      lowerPath.includes('/result') ||
+      lowerPath.includes('/status')
+    );
+  }
+
+  function triggerDebouncedDispatch(slug) {
+    const key = '_last_' + slug;
+    if (!window._pendingGfgSyncJobs[key] || Date.now() - window._pendingGfgSyncJobs[key] > 5000) {
+      window._pendingGfgSyncJobs[key] = Date.now();
+      dispatchSolvedSubmission(slug);
+    }
   }
 
   // Helper to determine GFG acceptance from response payload
   function isGfgAccepted(data) {
-    if (!data) return false;
-    const verdict = (data.verdict || data.result || '').toString().toLowerCase();
-    if (verdict.includes('correct') || verdict.includes('accepted')) return true;
+    if (!data || typeof data !== 'object') return false;
+    if (hasAcceptedVerdictText(data.verdict || data.result)) return true;
     if (data.percent === 100 || data.percent === '100') return true;
     if (data.passed === true || data.allTestCasesPassed === true) return true;
     if (data.view_mode === 'correct') return true;
     if (data.status === 'SUCCESS' && data.sub_status === 1) return true;
     if (data.message && typeof data.message === 'object') {
-      const msgVerdict = (data.message.verdict || data.message.status || data.message.result || '').toString().toLowerCase();
-      if (msgVerdict.includes('correct') || msgVerdict.includes('accepted')) return true;
+      if (hasAcceptedVerdictText(data.message.verdict || data.message.status || data.message.result)) return true;
     }
     if (typeof data.message === 'string') {
-      const msgLower = data.message.toLowerCase();
-      if (msgLower.includes('correct') || msgLower.includes('accepted')) return true;
+      if (hasAcceptedVerdictText(data.message)) return true;
     }
     return false;
   }
@@ -202,14 +237,14 @@
       if (typeof body === 'string') {
         try { parsed = JSON.parse(body); } catch(e) {}
         if (!parsed) {
-          parsed = {};
-          for (const pair of body.split('&')) {
-            const [k, v] = pair.split('=');
-            if (k) parsed[decodeURIComponent(k)] = decodeURIComponent(v || '');
+          parsed = Object.create(null);
+          const params = new URLSearchParams(body);
+          for (const [k, v] of params.entries()) {
+            parsed[k] = v;
           }
         }
       } else if (body instanceof FormData) {
-        parsed = {};
+        parsed = Object.create(null);
         for (let [key, val] of body.entries()) {
           parsed[key] = val;
         }
@@ -243,31 +278,17 @@
 
     const response = await originalFetch.apply(this, args);
 
-    if (!url || !url.includes('geeksforgeeks.org')) return response;
+    if (!isGfgSubmissionEndpoint(url)) return response;
 
     // Intercept GFG post submissions or GET status polling
-    if (url.includes('api')) {
-      if (method === 'POST') {
-        try {
-          const clone = response.clone();
-          const data = await clone.json();
-          if (isGfgAccepted(data)) {
-            dispatchSolvedSubmission(getTitleSlug());
-          }
-        } catch (e) {}
-      } else if (method === 'GET') {
-        try {
-          const clone = response.clone();
-          const data = await clone.json();
-          if (isGfgAccepted(data)) {
-            const slug = getTitleSlug();
-            if (!window._pendingGfgSyncJobs['_last_' + slug] || Date.now() - window._pendingGfgSyncJobs['_last_' + slug] > 5000) {
-              window._pendingGfgSyncJobs['_last_' + slug] = Date.now();
-              dispatchSolvedSubmission(slug);
-            }
-          }
-        } catch (e) {}
-      }
+    if (method === 'POST' || method === 'GET') {
+      try {
+        const clone = response.clone();
+        const data = await clone.json();
+        if (isGfgAccepted(data)) {
+          triggerDebouncedDispatch(getTitleSlug());
+        }
+      } catch (e) {}
     }
 
     return response;
@@ -293,15 +314,11 @@
     }
 
     this.addEventListener('load', function() {
-      if (!url || !url.includes('geeksforgeeks.org') || !url.includes('api')) return;
+      if (!isGfgSubmissionEndpoint(url)) return;
       try {
         const data = JSON.parse(this.responseText);
         if (isGfgAccepted(data)) {
-          const slug = getTitleSlug();
-          if (!window._pendingGfgSyncJobs['_last_' + slug] || Date.now() - window._pendingGfgSyncJobs['_last_' + slug] > 5000) {
-            window._pendingGfgSyncJobs['_last_' + slug] = Date.now();
-            dispatchSolvedSubmission(slug);
-          }
+          triggerDebouncedDispatch(getTitleSlug());
         }
       } catch (e) {}
     });

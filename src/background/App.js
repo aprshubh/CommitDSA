@@ -1,13 +1,95 @@
 // @ts-check
 
 import { StorageService } from '../services/StorageService.js';
-import { QueueService } from '../services/QueueService.js';
+import { QueueService, QUEUE_RETRY_ALARM } from '../services/QueueService.js';
 import { LeetCodeService } from '../platforms/leetcode/service.js';
 import { GfgService } from '../platforms/gfg/service.js';
 import { Logger } from '../utils/Logger.js';
-import { getActiveDateString, getSyncPath } from '../utils/path.js';
+import { QUEUE_STATUS } from '../utils/constants.js';
+import {
+  getActiveDateString,
+  getSyncPath,
+  sanitizeRepoFilePath,
+  sanitizePlatformUrl
+} from '../utils/path.js';
 
 const log = Logger.prototype.child ? new Logger().child('App') : new Logger('App');
+
+const ALLOWED_SENDER_HOSTS = [
+  'leetcode.com',
+  'www.geeksforgeeks.org',
+  'practice.geeksforgeeks.org'
+];
+
+function isExtensionPageSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  if (sender.tab) return false;
+  const extOrigin = chrome.runtime.getURL('');
+  return !sender.url || sender.url.startsWith(extOrigin);
+}
+
+function isAllowedPlatformSender(sender) {
+  if (!sender || sender.id !== chrome.runtime.id) return false;
+  const rawUrl = sender.tab?.url || sender.url || '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return ALLOWED_SENDER_HOSTS.some(
+      (allowed) => host === allowed || (allowed === 'leetcode.com' && host.endsWith('.leetcode.com'))
+    );
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Validates and normalizes an incoming SolvedProblem payload from a content script.
+ * @param {any} raw
+ * @returns {import('../models/types.js').SolvedProblem | null}
+ */
+function validateSubmissionPayload(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const platform = typeof raw.platform === 'string' ? raw.platform.trim().slice(0, 20) : '';
+  const normalizedPlatform = platform.toLowerCase();
+  if (!['leetcode', 'gfg'].includes(normalizedPlatform)) return null;
+
+  const slug = typeof raw.slug === 'string' ? raw.slug.trim() : '';
+  if (!slug || slug.length > 160 || !/^[a-zA-Z0-9-_]+$/.test(slug)) return null;
+
+  const language = typeof raw.language === 'string' ? raw.language.trim() : '';
+  if (!language || language.length > 60 || !/^[a-zA-Z0-9+#._-]+$/.test(language)) return null;
+
+  const code = typeof raw.code === 'string' ? raw.code : '';
+  if (!code.trim() || code.length > 1_000_000) return null;
+
+  const title = (typeof raw.title === 'string' ? raw.title.trim().slice(0, 220) : '') || slug;
+  const difficulty = (typeof raw.difficulty === 'string' ? raw.difficulty.trim().slice(0, 40) : '') || 'Medium';
+
+  let customPath;
+  if (raw.customPath !== undefined && raw.customPath !== null && raw.customPath !== '') {
+    const safeCustom = sanitizeRepoFilePath(raw.customPath);
+    if (!safeCustom) return null;
+    customPath = safeCustom;
+  }
+
+  return {
+    id: `${normalizedPlatform}-${slug}-${language.toLowerCase()}`,
+    title,
+    slug,
+    platform,
+    language,
+    difficulty,
+    topics: Array.isArray(raw.topics)
+      ? raw.topics.filter(t => typeof t === 'string').map(t => t.trim().slice(0, 80)).filter(Boolean).slice(0, 30)
+      : [],
+    code,
+    url: sanitizePlatformUrl(raw.url, normalizedPlatform),
+    solvedAt: typeof raw.solvedAt === 'number' ? raw.solvedAt : Date.now(),
+    metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
+    ...(customPath ? { customPath } : {})
+  };
+}
 
 // Mapping of platform identifiers to their background service fetchers
 const platforms = {
@@ -20,7 +102,7 @@ const platforms = {
 const PLATFORM_MATCHES = {
   leetcode: [
     'https://leetcode.com/problems/*',
-    'https://*.leetcode.com/problems/*'
+    'https://www.leetcode.com/problems/*'
   ],
   gfg: [
     'https://www.geeksforgeeks.org/problems/*',
@@ -74,7 +156,6 @@ async function applyContentScripts(enabled) {
         await registerContentScriptIfMissing({
             id: scriptId,
             js: ['content/content.js'],
-            css: ['content/content.css'],
             matches: matches,
             runAt: 'document_idle',
             world: 'ISOLATED'
@@ -180,6 +261,14 @@ export function registerListeners() {
   // 2. Alarms Listener
   chrome.alarms.onAlarm.addListener(async (alarm) => {
     log.info(`Alarm fired: ${alarm.name}`);
+    if (alarm.name === QUEUE_RETRY_ALARM) {
+      try {
+        await QueueService.processQueue();
+      } catch (e) {
+        log.error('Failed to process retry queue alarm:', e);
+      }
+      return;
+    }
     for (const platformId of Object.keys(platforms)) {
       if (alarm.name === `fetch_${platformId}_DailyChallenge`) {
         try {
@@ -204,6 +293,17 @@ export function registerListeners() {
 
   // 4. Message Dispatcher
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (!request || typeof request !== 'object' || sender?.id !== chrome.runtime.id) {
+      return false;
+    }
+
+    const fromExtensionPage = isExtensionPageSender(sender);
+    const fromAllowedPlatform = isAllowedPlatformSender(sender);
+    if (!fromExtensionPage && !fromAllowedPlatform) {
+      log.warn('Rejected message from unauthorized sender:', sender?.url || sender?.tab?.url);
+      return false;
+    }
+
     const type = request.type;
 
     if (type === 'CHECK_SYNC_CONFIG') {
@@ -225,7 +325,13 @@ export function registerListeners() {
 
     if (type === 'ENRICH_SUBMISSION_DETAILS') {
       const solvedProblem = request.data;
-      if (solvedProblem.platform.toLowerCase() === 'leetcode') {
+      if (!solvedProblem || typeof solvedProblem !== 'object') {
+        sendResponse(null);
+        return false;
+      }
+      const platform = typeof solvedProblem.platform === 'string' ? solvedProblem.platform.toLowerCase() : '';
+      const slug = typeof solvedProblem.slug === 'string' ? solvedProblem.slug.trim() : '';
+      if (platform === 'leetcode' && slug && /^[a-zA-Z0-9-_]{1,160}$/.test(slug)) {
         const query = `
           query questionTitle($titleSlug: String!) {
             question(titleSlug: $titleSlug) {
@@ -243,10 +349,13 @@ export function registerListeners() {
           },
           body: JSON.stringify({
             query,
-            variables: { titleSlug: solvedProblem.slug }
+            variables: { titleSlug: slug }
           })
         })
-          .then(res => res.json())
+          .then(res => {
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            return res.json();
+          })
           .then(result => {
             const question = result.data?.question;
             if (question && question.questionFrontendId) {
@@ -256,7 +365,7 @@ export function registerListeners() {
             sendResponse(solvedProblem);
           })
           .catch(err => {
-            log.warn(`Failed to enrich LeetCode details for slug ${solvedProblem.slug}:`, err);
+            log.warn(`Failed to enrich LeetCode details for slug ${slug}:`, err);
             sendResponse(solvedProblem);
           });
       } else {
@@ -266,6 +375,10 @@ export function registerListeners() {
     }
 
     if (type === 'FORCE_RUN_QUEUE') {
+      if (!fromExtensionPage) {
+        sendResponse({ success: false, error: 'Unauthorized sender' });
+        return false;
+      }
       QueueService.processQueue()
         .then(() => sendResponse({ success: true }))
         .catch(err => sendResponse({ success: false, error: err.message }));
@@ -274,21 +387,61 @@ export function registerListeners() {
 
     if (type === 'GET_SYNC_PATH') {
       const p = request.data;
-      const syncPath = getSyncPath(p.platform, p.difficulty, p.title, p.language);
+      if (!p || typeof p !== 'object' || typeof p.platform !== 'string' || typeof p.title !== 'string') {
+        sendResponse('');
+        return false;
+      }
+      const syncPath = getSyncPath(p.platform, p.difficulty || 'Medium', p.title, p.language || 'cpp');
       sendResponse(syncPath);
       return false; // synchronous reply
     }
 
     if (type === 'COMMIT_SUBMISSION') {
-      QueueService.enqueue(request.data)
-        .then(() => sendResponse({ success: true }))
-        .catch(err => sendResponse({ success: false, error: err.message }));
+      const validated = validateSubmissionPayload(request.data);
+      if (!validated) {
+        sendResponse({ success: false, error: 'Invalid submission payload or destination path.' });
+        return false;
+      }
+      (async () => {
+        try {
+          await QueueService.enqueue(validated);
+          await QueueService.processQueue();
+
+          const { syncQueue = [] } = await StorageService.get('syncQueue');
+          const item = syncQueue.find(entry => entry.id === validated.id);
+          if (item && item.status === QUEUE_STATUS.FAILED) {
+            sendResponse({
+              success: false,
+              error: item.error?.message || 'Failed to push to GitHub.'
+            });
+            return;
+          }
+          const isQueued = item && item.status !== QUEUE_STATUS.COMPLETED;
+          sendResponse({ success: true, queued: Boolean(isQueued) });
+        } catch (err) {
+          sendResponse({ success: false, error: err.message });
+        }
+      })();
       return true;
     }
 
     if (type === 'REGISTER_LOCAL_SOLVE') {
       const solvedProblem = request.data;
+      if (
+        !solvedProblem ||
+        typeof solvedProblem !== 'object' ||
+        typeof solvedProblem.platform !== 'string' ||
+        typeof solvedProblem.slug !== 'string' ||
+        !/^[a-zA-Z0-9-_]{1,160}$/.test(solvedProblem.slug)
+      ) {
+        sendResponse({ success: false, error: 'Invalid solve payload' });
+        return false;
+      }
       const platformId = solvedProblem.platform.toLowerCase();
+      if (!['leetcode', 'gfg'].includes(platformId)) {
+        sendResponse({ success: false, error: 'Unsupported platform' });
+        return false;
+      }
       const todayStr = getActiveDateString(platformId);
 
       const completedKey = `${platformId}_completedDates`;
@@ -301,11 +454,13 @@ export function registerListeners() {
         const solvedSlugs = data[solvedSlugsKey] || [];
         const solvedStats = data[solvedKey] || { total: 0, easy: 0, medium: 0, hard: 0 };
 
-        let shouldMarkCompleted = true;
         const todayPotd = data[dailyQuestionKey];
-        if (todayPotd && todayPotd.titleSlug && todayPotd.titleSlug !== solvedProblem.slug) {
-          shouldMarkCompleted = false;
-        }
+        const shouldMarkCompleted = Boolean(
+          todayPotd &&
+          todayPotd.date === todayStr &&
+          todayPotd.titleSlug &&
+          todayPotd.titleSlug === solvedProblem.slug
+        );
 
         if (shouldMarkCompleted && !completedDates.includes(todayStr)) {
           completedDates.push(todayStr);
@@ -314,7 +469,7 @@ export function registerListeners() {
         if (platformId !== 'leetcode' && !solvedSlugs.includes(solvedProblem.slug)) {
           solvedSlugs.push(solvedProblem.slug);
           
-          const diff = solvedProblem.difficulty.toLowerCase().trim();
+          const diff = (solvedProblem.difficulty || 'medium').toLowerCase().trim();
           let category = 'easy';
           if (diff === 'medium') category = 'medium';
           else if (diff === 'hard') category = 'hard';
@@ -338,8 +493,13 @@ export function registerListeners() {
     }
 
     if (type === 'GET_DASHBOARD_DATA' || type === 'FORCE_REFRESH_DAILY') {
+      if (!fromExtensionPage) {
+        sendResponse({ error: 'Unauthorized sender' });
+        return false;
+      }
       const platformId = request.platform || 'leetcode';
-      const service = platforms[platformId.toLowerCase()];
+      const normalizedPlatform = platformId.toLowerCase();
+      const service = platforms[normalizedPlatform];
       if (!service) {
         sendResponse({ error: `Unsupported platform: ${platformId}` });
         return;
@@ -348,7 +508,7 @@ export function registerListeners() {
       const completedKey = `${service.storagePrefix}_completedDates`;
       const statsKey = `${service.storagePrefix}_solvedStats`;
       const dailyQuestKey = `${service.storagePrefix}_dailyQuestion`;
-      const lastSyncTimeKey = platformId === 'leetcode' ? 'lastSyncTime' : 'lastGfgSyncTime';
+      const lastSyncTimeKey = normalizedPlatform === 'leetcode' ? 'lastSyncTime' : 'lastGfgSyncTime';
 
       const fetchFreshData = () => {
         service.fetchDailyChallenge().then(async (challengeData) => {

@@ -1,6 +1,7 @@
 // @ts-check
 
 import { StorageService } from '../../services/StorageService.js';
+import { sanitizePlatformUrl } from '../../utils/path.js';
 import { Logger } from '../../utils/Logger.js';
 
 const log = Logger.prototype.child ? new Logger().child('LeetCodeService') : new Logger('LeetCodeService');
@@ -46,9 +47,10 @@ export const LeetCodeService = {
       
       let todayQuestion = null;
       if (activeQuestion && activeQuestion.question && activeQuestion.date) {
+        const safeLink = sanitizePlatformUrl(activeQuestion.link, 'leetcode');
         todayQuestion = {
           date: activeQuestion.date,
-          link: activeQuestion.link,
+          link: safeLink || `https://leetcode.com/problems/${encodeURIComponent(activeQuestion.question.titleSlug || '')}/`,
           title: activeQuestion.question.title,
           titleSlug: activeQuestion.question.titleSlug,
           difficulty: activeQuestion.question.difficulty
@@ -97,19 +99,24 @@ export const LeetCodeService = {
     `;
 
     try {
-      const statusResponse = await fetch(LEETCODE_GRAPHQL_URL, {
-        method: 'POST',
-        headers: LC_HEADERS,
-        credentials: 'include',
-        body: JSON.stringify({ query: userStatusQuery })
-      });
-      
-      const statusResult = await statusResponse.json();
-      const userStatus = statusResult.data?.userStatus;
-      
-      if (userStatus && userStatus.isSignedIn && userStatus.username) {
-        const activeUsername = userStatus.username;
+      let activeUsername = typeof username === 'string' ? username.trim() : '';
+
+      if (!activeUsername) {
+        const statusResponse = await fetch(LEETCODE_GRAPHQL_URL, {
+          method: 'POST',
+          headers: LC_HEADERS,
+          credentials: 'include',
+          body: JSON.stringify({ query: userStatusQuery })
+        });
         
+        const statusResult = await statusResponse.json();
+        const userStatus = statusResult.data?.userStatus;
+        if (userStatus && userStatus.isSignedIn && userStatus.username) {
+          activeUsername = userStatus.username;
+        }
+      }
+
+      if (activeUsername) {
         const statsQuery = `
           query userProblemsSolved($username: String!) {
             matchedUser(username: $username) {
@@ -136,6 +143,8 @@ export const LeetCodeService = {
         
         const statsResult = await statsResponse.json();
         const matchedUser = statsResult.data?.matchedUser;
+        if (!matchedUser) return null;
+
         const acSubmissions = matchedUser?.submitStats?.acSubmissionNum || [];
         const ranking = matchedUser?.profile?.ranking || 0;
         

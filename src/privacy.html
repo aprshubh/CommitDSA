@@ -4,15 +4,12 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Privacy Policy - CommitDSA</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   <style>
     /* ─── Design Tokens & Theme Variables ───────────────── */
     :root {
       --speed: 0.3s;
       --ease: cubic-bezier(0.4, 0, 0.2, 1);
-      --font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     }
 
     /* Light Theme Variables (Default) */
@@ -328,50 +325,6 @@
     </main>
   </div>
 
-  <script>
-    'use strict';
-
-    document.addEventListener('DOMContentLoaded', () => {
-      const themeToggle = document.getElementById('theme-toggle');
-      
-      // Apply initial theme from storage or fallback to localStorage / default to light
-      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        chrome.storage.local.get(['theme'], ({ theme }) => {
-          const activeTheme = theme || 'light';
-          applyTheme(activeTheme);
-        });
-      } else {
-        const savedTheme = localStorage.getItem('theme') || 'light';
-        applyTheme(savedTheme);
-      }
-
-      if (themeToggle) {
-        themeToggle.addEventListener('click', () => {
-          const isDark = document.body.classList.contains('theme-dark');
-          const nextTheme = isDark ? 'light' : 'dark';
-          
-          applyTheme(nextTheme);
-          
-          if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-            chrome.storage.local.set({ theme: nextTheme });
-          } else {
-            localStorage.setItem('theme', nextTheme);
-          }
-        });
-      }
-
-      function applyTheme(theme) {
-        if (theme === 'dark') {
-          document.body.classList.remove('theme-light');
-          document.body.classList.add('theme-dark');
-          if (themeToggle) themeToggle.classList.add('dark-active');
-        } else {
-          document.body.classList.remove('theme-dark');
-          document.body.classList.add('theme-light');
-          if (themeToggle) themeToggle.classList.remove('dark-active');
-        }
-      }
-    });
-  </script>
+  <script src="privacy.js"></script>
 </body>
 </html>

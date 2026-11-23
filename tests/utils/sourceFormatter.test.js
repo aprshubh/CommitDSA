@@ -69,6 +69,74 @@ describe('sourceFormatter.js utility tests', () => {
       const count = (result.match(/#include/g) || []).length;
       expect(count).toBe(1);
     });
+
+    it('should NOT inject C++ boilerplate into C files', () => {
+      const problem = {
+        id: 'leetcode-two-sum-c',
+        title: 'Two Sum',
+        slug: 'two-sum',
+        platform: 'LeetCode',
+        language: 'c',
+        difficulty: 'Easy',
+        topics: [],
+        code: 'int main() { return 0; }',
+        url: 'https://leetcode.com/problems/two-sum/',
+        solvedAt: 12345
+      };
+
+      const result = formatSourceCode(problem);
+      expect(result).not.toContain('bits/stdc++.h');
+      expect(result).not.toContain('using namespace std;');
+    });
+
+    it('should use language-appropriate comment headers for Ruby, SQL, and PHP', () => {
+      const base = {
+        id: 'test-1',
+        title: 'Test',
+        slug: 'test',
+        platform: 'LeetCode',
+        difficulty: 'Easy',
+        topics: [],
+        url: 'https://leetcode.com/problems/test/',
+        solvedAt: 12345
+      };
+
+      const rb = formatSourceCode({ ...base, language: 'ruby', code: 'puts 1' });
+      expect(rb).toMatch(/^# Problem Link/);
+
+      const sql = formatSourceCode({ ...base, language: 'sql', code: 'SELECT 1;' });
+      expect(sql).toMatch(/^-- Problem Link/);
+
+      const php = formatSourceCode({ ...base, language: 'php', code: '<?php\necho 1;' });
+      expect(php).toMatch(/^<\?php\n\/\*\*/);
+    });
+
+    it('should sanitize comment-closing sequences and newlines in header metadata', () => {
+      const problem = {
+        id: 'test-2',
+        title: 'Test\nInjected',
+        slug: 'test',
+        platform: 'LeetCode */ evil()',
+        difficulty: 'Easy """\nprint(1)',
+        language: 'cpp',
+        topics: [],
+        code: 'int main() {}',
+        url: 'https://evil.example/problems/test/',
+        solvedAt: 12345
+      };
+
+      const cppResult = formatSourceCode(problem);
+      // Untrusted URL falls back to canonical platform URL
+      expect(cppResult).not.toContain('evil.example');
+      // Comment-closing delimiter is neutralized inside header
+      const headerEnd = cppResult.indexOf(' */');
+      const headerBody = cppResult.slice(0, headerEnd);
+      expect(headerBody).not.toContain('*/');
+
+      const pyResult = formatSourceCode({ ...problem, language: 'python3', code: 'pass' });
+      const pyHeaderBody = pyResult.slice(3, pyResult.indexOf('\n"""'));
+      expect(pyHeaderBody).not.toContain('"""');
+    });
   });
 
   describe('formatCommitMessage', () => {

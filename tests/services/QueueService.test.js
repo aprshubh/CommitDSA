@@ -5,6 +5,9 @@ const mockStore = {};
 // @ts-ignore
 global.chrome = {
   runtime: { lastError: null },
+  alarms: {
+    create: vi.fn()
+  },
   storage: {
     local: {
       get: vi.fn((keys, callback) => {
@@ -38,9 +41,9 @@ vi.mock('../../src/services/SyncService.js', () => {
 
 // Import mock target after mocking SyncService
 import { SyncService } from '../../src/services/SyncService.js';
-import { QueueService } from '../../src/services/QueueService.js';
+import { QueueService, QUEUE_RETRY_ALARM } from '../../src/services/QueueService.js';
 import { QUEUE_STATUS } from '../../src/utils/constants.js';
-import { InvalidTokenError, NetworkError } from '../../src/utils/errors.js';
+import { InvalidTokenError, NetworkError, RateLimitError } from '../../src/utils/errors.js';
 
 describe('QueueService tests', () => {
   beforeEach(() => {
@@ -221,5 +224,77 @@ describe('QueueService tests', () => {
 
     const queue = mockStore['syncQueue'];
     expect(queue[0].status).toBe(QUEUE_STATUS.COMPLETED); // Restored to pending, then processed to completion
+  });
+
+  it('should rescan and process items enqueued while processQueue is already active', async () => {
+    let resolveFirstPush;
+    // @ts-ignore
+    SyncService.pushToGitHub
+      .mockImplementationOnce(() => new Promise(resolve => { resolveFirstPush = resolve; }))
+      .mockResolvedValueOnce(true);
+
+    const problem1 = {
+      id: 'leetcode-one-cpp',
+      title: '1. One',
+      slug: 'one',
+      platform: 'LeetCode',
+      language: 'cpp',
+      difficulty: 'Easy',
+      topics: [],
+      code: 'int main() { return 1; }',
+      url: 'https://leetcode.com/problems/one/',
+      solvedAt: Date.now()
+    };
+
+    const problem2 = {
+      id: 'leetcode-two-cpp',
+      title: '2. Two',
+      slug: 'two',
+      platform: 'LeetCode',
+      language: 'cpp',
+      difficulty: 'Easy',
+      topics: [],
+      code: 'int main() { return 2; }',
+      url: 'https://leetcode.com/problems/two/',
+      solvedAt: Date.now()
+    };
+
+    await QueueService.enqueue(problem1);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await QueueService.enqueue(problem2);
+
+    resolveFirstPush(true);
+    await new Promise(resolve => setTimeout(resolve, 60));
+
+    const queue = mockStore['syncQueue'];
+    expect(queue.length).toBe(2);
+    expect(queue.every(item => item.status === QUEUE_STATUS.COMPLETED)).toBe(true);
+    expect(SyncService.pushToGitHub).toHaveBeenCalledTimes(2);
+  });
+
+  it('should schedule a retry alarm when RateLimitError occurs', async () => {
+    // @ts-ignore
+    SyncService.pushToGitHub.mockRejectedValueOnce(new RateLimitError('Rate limited', 90));
+
+    const problem = {
+      id: 'leetcode-rate-cpp',
+      title: '1. Two Sum',
+      slug: 'two-sum',
+      platform: 'LeetCode',
+      language: 'cpp',
+      difficulty: 'Easy',
+      topics: [],
+      code: 'int main() {}',
+      url: 'https://leetcode.com/problems/two-sum/',
+      solvedAt: Date.now()
+    };
+
+    await QueueService.enqueue(problem);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    expect(global.chrome.alarms.create).toHaveBeenCalledWith(
+      QUEUE_RETRY_ALARM,
+      expect.objectContaining({ delayInMinutes: 1.5 })
+    );
   });
 });
