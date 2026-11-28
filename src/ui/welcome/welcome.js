@@ -180,6 +180,11 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       chrome.storage.local.set(updates, () => {
+        if (chrome.runtime && chrome.runtime.lastError) {
+          feedbackEl.textContent = `Failed to save settings: ${chrome.runtime.lastError.message}`;
+          feedbackEl.className   = 'qs-feedback error';
+          return;
+        }
         if (token) {
           hasStoredToken = true;
           if (tokenInput) {
@@ -190,6 +195,12 @@ document.addEventListener('DOMContentLoaded', () => {
         renderSetupStatus('configured', repo);
         feedbackEl.textContent = 'Connected! GitHub Push is now active.';
         feedbackEl.className   = 'qs-feedback success';
+
+        if (chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+          chrome.runtime.sendMessage({ type: 'FORCE_RUN_QUEUE' }, () => {
+            void chrome.runtime.lastError;
+          });
+        }
       });
     });
   }

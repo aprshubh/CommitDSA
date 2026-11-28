@@ -10,8 +10,8 @@
    Every other part of the code reads from this object.
 ================================================================ */
 const ALLOWED_PLATFORM_HOSTS = {
-  leetcode: ['leetcode.com'],
-  gfg: ['geeksforgeeks.org']
+  leetcode: ['leetcode.com', 'www.leetcode.com'],
+  gfg: ['geeksforgeeks.org', 'www.geeksforgeeks.org', 'practice.geeksforgeeks.org']
 };
 
 function sanitizePlatformUrl(rawUrl, platform) {
@@ -27,8 +27,7 @@ function sanitizePlatformUrl(rawUrl, platform) {
     const parsed = trimmed.startsWith('/') ? new URL(trimmed, baseOrigin) : new URL(trimmed);
     if (parsed.protocol !== 'https:') return '';
     const host = parsed.hostname.toLowerCase();
-    const isAllowed = allowedHosts.some((a) => host === a || host.endsWith(`.${a}`));
-    return isAllowed ? parsed.toString() : '';
+    return allowedHosts.includes(host) ? parsed.toString() : '';
   } catch (e) {
     return '';
   }
@@ -77,6 +76,10 @@ let statusHideTimer     = null;
 let refreshCooldownInt  = null;
 let initialSettingsSnap = null;
 let hasStoredToken      = false;
+let dashboardRequestGen = 0;
+let backlogRequestGen   = 0;
+let statusRequestGen    = 0;
+let tabsRequestGen      = 0;
 
 /* ================================================================
    UTILITIES
@@ -215,9 +218,11 @@ function buildTabs(onReady) {
     if (onReady) onReady();
     return;
   }
-  container.textContent = '';
+  const reqGen = ++tabsRequestGen;
 
   chrome.storage.local.get(['enabledPlatforms'], (data) => {
+    if (reqGen !== tabsRequestGen || chrome.runtime.lastError) return;
+    container.textContent = '';
     const enabledList  = data.enabledPlatforms || Object.keys(PLATFORMS);
     const enabledPlats = Object.values(PLATFORMS).filter(cfg => enabledList.includes(cfg.id));
 
@@ -391,7 +396,12 @@ function renderChallenge(dailyQuestion, completedDates) {
 ================================================================ */
 function renderStats(solvedStats) {
   const totalEl = document.getElementById('stat-total');
-  if (totalEl) totalEl.textContent = solvedStats?.total ?? '—';
+  if (totalEl) {
+    totalEl.textContent = solvedStats?.total ?? '—';
+    totalEl.title = solvedStats?.isEstimate
+      ? 'Estimated locally — add your handle in Settings for exact profile sync'
+      : '';
+  }
 
   const diffList = document.getElementById('diff-list');
   const diffBar  = document.getElementById('diff-bar');
@@ -478,36 +488,49 @@ function updateGitHubStatus() {
   const repoSub = document.getElementById('gh-repo-sub');
   if (!dot) return;
 
-  chrome.storage.local.get(['githubToken', 'githubRepo', 'githubEnabled'], ({ githubToken, githubRepo, githubEnabled }) => {
-    const hasToken  = !!(githubToken && githubToken.trim().length > 0);
-    const cleanRepo = cleanRepoInput(githubRepo);
-    const hasRepo   = cleanRepo.length > 0;
+  const reqGen = ++statusRequestGen;
 
-    if (githubEnabled && hasToken && hasRepo) {
-      dot.className = 'status-pulse connected';
-      dot.title = 'GitHub Connected & Active';
-      dot.setAttribute('aria-label', 'GitHub Connected and Active');
-    } else if (hasToken || hasRepo) {
-      dot.className = 'status-pulse warning';
-      dot.title = 'Configuration Incomplete / Disabled';
-      dot.setAttribute('aria-label', 'GitHub Configuration Incomplete or Disabled');
-    } else {
-      dot.className = 'status-pulse';
-      dot.title = 'GitHub Sync Not Configured';
-      dot.setAttribute('aria-label', 'GitHub Sync Not Configured');
-    }
+  chrome.storage.local.get(
+    ['githubToken', 'githubRepo', 'githubEnabled', 'readmeSyncStatus'],
+    ({ githubToken, githubRepo, githubEnabled, readmeSyncStatus }) => {
+      if (reqGen !== statusRequestGen || chrome.runtime.lastError) return;
+      const hasToken  = !!(githubToken && githubToken.trim().length > 0);
+      const cleanRepo = cleanRepoInput(githubRepo);
+      const hasRepo   = cleanRepo.length > 0;
 
-    if (repoSub) {
-      if (hasRepo) {
-        repoSub.textContent = cleanRepo;
-        repoSub.title = cleanRepo;
-        repoSub.style.display = 'block';
+      if (githubEnabled && hasToken && hasRepo) {
+        if (readmeSyncStatus && readmeSyncStatus.status === 'failed') {
+          const reason = readmeSyncStatus.error?.message || readmeSyncStatus.error?.reason || 'README update failed';
+          dot.className = 'status-pulse warning';
+          dot.title = `Solutions synced, but README update failed: ${reason}`;
+          dot.setAttribute('aria-label', `GitHub Connected — README update failed: ${reason}`);
+        } else {
+          dot.className = 'status-pulse connected';
+          dot.title = 'GitHub Connected & Active';
+          dot.setAttribute('aria-label', 'GitHub Connected and Active');
+        }
+      } else if (hasToken || hasRepo) {
+        dot.className = 'status-pulse warning';
+        dot.title = 'Configuration Incomplete / Disabled';
+        dot.setAttribute('aria-label', 'GitHub Configuration Incomplete or Disabled');
       } else {
-        repoSub.textContent = '';
-        repoSub.style.display = 'none';
+        dot.className = 'status-pulse';
+        dot.title = 'GitHub Sync Not Configured';
+        dot.setAttribute('aria-label', 'GitHub Sync Not Configured');
+      }
+
+      if (repoSub) {
+        if (hasRepo) {
+          repoSub.textContent = cleanRepo;
+          repoSub.title = cleanRepo;
+          repoSub.style.display = 'block';
+        } else {
+          repoSub.textContent = '';
+          repoSub.style.display = 'none';
+        }
       }
     }
-  });
+  );
 }
 
 function initPushToggle() {
@@ -536,7 +559,17 @@ function initPushToggle() {
         return;
       }
       chrome.storage.local.set({ githubEnabled: want }, () => {
+        if (chrome.runtime.lastError) {
+          toggle.checked = !want;
+          showSyncError('Failed to save GitHub toggle.');
+          return;
+        }
         updateGitHubStatus();
+        if (want) {
+          chrome.runtime.sendMessage({ type: 'FORCE_RUN_QUEUE' }, () => {
+            void chrome.runtime.lastError;
+          });
+        }
       });
       if (hint) hint.style.display = 'none';
     });
@@ -552,26 +585,37 @@ function updateBacklogPanel() {
   const btn   = document.getElementById('sync-backlog-btn');
   if (!panel || !text || !btn) return;
 
+  const reqGen = ++backlogRequestGen;
+
   chrome.storage.local.get(['syncQueue'], (data) => {
+    if (reqGen !== backlogRequestGen || chrome.runtime.lastError) return;
     const queue = data.syncQueue || [];
     const pendingCount = queue.filter(item =>
       item.status === 'pending' || (item.status === 'failed' && item.retryable)
     ).length;
-    const failedCount = queue.filter(item =>
-      item.status === 'failed' && !item.retryable
+    const retryableFailedCount = queue.filter(item =>
+      item.status === 'failed' && !item.retryable && item.error?.reason !== 'INVALID_PATH'
+    ).length;
+    const invalidPathCount = queue.filter(item =>
+      item.status === 'failed' && item.error?.reason === 'INVALID_PATH'
     ).length;
 
-    if (pendingCount > 0 || failedCount > 0) {
+    if (pendingCount > 0 || retryableFailedCount > 0) {
       panel.style.display = 'flex';
-      btn.dataset.hasFailed = failedCount > 0 ? 'true' : 'false';
-      if (failedCount > 0 && pendingCount > 0) {
-        text.textContent = `Retry ${failedCount} Failed & Sync ${pendingCount} Pending`;
-      } else if (failedCount > 0) {
-        text.textContent = `Retry ${failedCount} Failed Solution${failedCount > 1 ? 's' : ''}`;
+      btn.dataset.hasFailed = retryableFailedCount > 0 ? 'true' : 'false';
+      if (retryableFailedCount > 0 && pendingCount > 0) {
+        text.textContent = `Retry ${retryableFailedCount} Failed & Sync ${pendingCount} Pending`;
+      } else if (retryableFailedCount > 0) {
+        text.textContent = `Retry ${retryableFailedCount} Failed Solution${retryableFailedCount > 1 ? 's' : ''}`;
       } else {
         text.textContent = `Sync ${pendingCount} Backlog Solution${pendingCount > 1 ? 's' : ''}`;
       }
       btn.disabled = false;
+    } else if (invalidPathCount > 0) {
+      panel.style.display = 'flex';
+      btn.dataset.hasFailed = 'false';
+      text.textContent = `${invalidPathCount} Solution${invalidPathCount > 1 ? 's Have' : ' Has'} Invalid Path (Re-submit)`;
+      btn.disabled = true;
     } else {
       btn.dataset.hasFailed = 'false';
       panel.style.display = 'none';
@@ -599,8 +643,12 @@ function initBacklogSync() {
   });
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName === 'local' && changes.syncQueue) {
+    if (areaName !== 'local') return;
+    if (changes.syncQueue) {
       updateBacklogPanel();
+    }
+    if (changes.readmeSyncStatus) {
+      updateGitHubStatus();
     }
   });
 }
@@ -626,6 +674,7 @@ function setDashboardLoading(isLoading) {
 
 function loadDashboard(forceRefresh = false) {
   const targetPlatform = activePlatform;
+  const reqGen = ++dashboardRequestGen;
   const cfg = PLATFORMS[targetPlatform];
   if (!cfg) return;
   const prefix = cfg.prefix;
@@ -638,7 +687,7 @@ function loadDashboard(forceRefresh = false) {
 
   function renderFromStorage(callback) {
     chrome.storage.local.get([completedKey, statsKey, dailyQuestKey], (data) => {
-      if (activePlatform !== targetPlatform) return;
+      if (reqGen !== dashboardRequestGen || activePlatform !== targetPlatform || chrome.runtime.lastError) return;
       const completedDates = data[completedKey] || [];
       const solvedStats    = data[statsKey]     || null;
       const dailyQuestion  = data[dailyQuestKey] || null;
@@ -658,7 +707,7 @@ function loadDashboard(forceRefresh = false) {
   renderFromStorage(() => {
     const msgType = forceRefresh ? 'FORCE_REFRESH_DAILY' : 'GET_DASHBOARD_DATA';
     chrome.runtime.sendMessage({ type: msgType, platform: targetPlatform }, (res) => {
-      if (activePlatform !== targetPlatform) return;
+      if (reqGen !== dashboardRequestGen || activePlatform !== targetPlatform) return;
       if (chrome.runtime.lastError) {
         console.warn('[CommitDSA] Background msg error:', chrome.runtime.lastError.message);
         setDashboardLoading(false);
@@ -699,6 +748,10 @@ function persistEnabledPlatforms() {
   });
 
   chrome.storage.local.set({ enabledPlatforms }, () => {
+    if (chrome.runtime.lastError) {
+      showSettingsStatus(`Failed to update platforms: ${chrome.runtime.lastError.message}`, 'error');
+      return;
+    }
     buildTabs();
     showSettingsStatus('Platforms updated', 'success');
   });
@@ -971,6 +1024,10 @@ function saveSettings() {
     }
 
     chrome.storage.local.set(updates, () => {
+      if (chrome.runtime.lastError) {
+        showSettingsStatus(`Failed to save configuration: ${chrome.runtime.lastError.message}`, 'error');
+        return;
+      }
       if (enteredToken) {
         hasStoredToken = true;
         const tokenEl = document.getElementById('github-token');
@@ -989,6 +1046,12 @@ function saveSettings() {
       buildTabs();
       updateGitHubButtonsState();
       updateGitHubStatus();
+
+      if (nextGithubEnabled) {
+        chrome.runtime.sendMessage({ type: 'FORCE_RUN_QUEUE' }, () => {
+          void chrome.runtime.lastError;
+        });
+      }
     });
   });
 }

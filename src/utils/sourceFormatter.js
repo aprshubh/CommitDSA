@@ -18,6 +18,7 @@ function sanitizeHeaderValue(value) {
   return value
     .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
     .replace(/\*\//g, '* /')
+    .replace(/\*\)/g, '* )')
     .replace(/"""/g, '" " "')
     .trim();
 }
@@ -62,6 +63,16 @@ export function formatSourceCode(solvedProblem) {
   if (['rkt', 'clj'].includes(extension)) {
     const semiHeader = `; Problem Link : ${problemUrl}\n; Platform     : ${safePlatform}\n; Difficulty   : ${safeDifficulty}`;
     return `${semiHeader}\n\n${code}\n`;
+  }
+
+  if (extension === 'fs') {
+    const fsharpHeader = `// Problem Link : ${problemUrl}\n// Platform     : ${safePlatform}\n// Difficulty   : ${safeDifficulty}`;
+    return `${fsharpHeader}\n\n${code}\n`;
+  }
+
+  if (extension === 'ml') {
+    const ocamlHeader = `(*\n * Problem Link : ${problemUrl}\n * Platform     : ${safePlatform}\n * Difficulty   : ${safeDifficulty}\n *)`;
+    return `${ocamlHeader}\n\n${code}\n`;
   }
 
   if (extension === 'txt') {

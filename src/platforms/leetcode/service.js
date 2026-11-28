@@ -174,5 +174,100 @@ export const LeetCodeService = {
       log.warn('Error fetching LeetCode user stats:', error);
     }
     return null;
+  },
+
+  /**
+   * Independently verifies an accepted LeetCode submission via GraphQL before auto-syncing.
+   * Returns the authoritative server-stored source code when verified.
+   *
+   * @param {import('../../models/types.js').SolvedProblem} solvedProblem
+   * @returns {Promise<{ verified: boolean, reason?: string, code?: string, language?: string, title?: string, difficulty?: string }>}
+   */
+  async verifyAcceptedSubmission(solvedProblem) {
+    const rawId = solvedProblem?.metadata?.submissionId;
+    const submissionIdStr = rawId !== undefined && rawId !== null ? String(rawId).trim() : '';
+    if (!/^\d+$/.test(submissionIdStr)) {
+      return { verified: false, reason: 'Missing or invalid LeetCode submission ID.' };
+    }
+
+    const submissionId = Number(submissionIdStr);
+    if (!Number.isSafeInteger(submissionId) || submissionId <= 0) {
+      return { verified: false, reason: 'Out-of-range LeetCode submission ID.' };
+    }
+
+    const query = `
+      query verifySubmission($submissionId: Int!) {
+        submissionDetails(submissionId: $submissionId) {
+          statusCode
+          code
+          lang {
+            name
+          }
+          question {
+            titleSlug
+            questionFrontendId
+            title
+            difficulty
+          }
+        }
+      }
+    `;
+
+    try {
+      const response = await fetch(LEETCODE_GRAPHQL_URL, {
+        method: 'POST',
+        headers: LC_HEADERS,
+        credentials: 'include',
+        body: JSON.stringify({
+          query,
+          variables: { submissionId }
+        })
+      });
+
+      if (!response.ok) {
+        return { verified: false, reason: `LeetCode verification HTTP ${response.status}` };
+      }
+
+      const result = await response.json();
+      const details = result?.data?.submissionDetails;
+      if (!details) {
+        return { verified: false, reason: 'Submission details not found on LeetCode.' };
+      }
+
+      if (Number(details.statusCode) !== 10) {
+        return { verified: false, reason: 'Submission is not marked Accepted on LeetCode.' };
+      }
+
+      const serverSlug = details.question?.titleSlug ? String(details.question.titleSlug).trim().toLowerCase() : '';
+      if (serverSlug && serverSlug !== solvedProblem.slug.toLowerCase()) {
+        return { verified: false, reason: 'Submission problem slug mismatch.' };
+      }
+
+      const serverCode = typeof details.code === 'string' ? details.code : '';
+      if (!serverCode.trim()) {
+        return { verified: false, reason: 'Verified submission returned empty source code.' };
+      }
+
+      const serverLang = details.lang && typeof details.lang.name === 'string' && details.lang.name.trim()
+        ? details.lang.name.trim()
+        : undefined;
+      const serverTitle = details.question?.questionFrontendId && details.question?.title
+        ? `${details.question.questionFrontendId}. ${details.question.title}`
+        : undefined;
+      const serverDifficulty = typeof details.question?.difficulty === 'string'
+        ? details.question.difficulty
+        : undefined;
+
+      return {
+        verified: true,
+        code: serverCode,
+        language: serverLang,
+        title: serverTitle,
+        difficulty: serverDifficulty
+      };
+    } catch (error) {
+      log.warn('Error verifying LeetCode submission:', error);
+      return { verified: false, reason: 'Failed to verify submission with LeetCode.' };
+    }
   }
 };

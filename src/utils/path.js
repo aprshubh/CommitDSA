@@ -40,8 +40,8 @@ export function isValidRepoPath(repo) {
 }
 
 const ALLOWED_PLATFORM_HOSTS = {
-  leetcode: ['leetcode.com'],
-  gfg: ['geeksforgeeks.org']
+  leetcode: ['leetcode.com', 'www.leetcode.com'],
+  gfg: ['geeksforgeeks.org', 'www.geeksforgeeks.org', 'practice.geeksforgeeks.org']
 };
 
 /**
@@ -73,9 +73,7 @@ export function sanitizePlatformUrl(rawUrl, platform) {
 
     if (parsed.protocol !== 'https:') return '';
     const host = parsed.hostname.toLowerCase();
-    const isAllowed = allowedHosts.some(
-      (allowed) => host === allowed || host.endsWith(`.${allowed}`)
-    );
+    const isAllowed = allowedHosts.includes(host);
     if (!isAllowed) return '';
     return parsed.toString();
   } catch (e) {
@@ -302,20 +300,63 @@ export function disambiguateRepoFilePath(filePath, slug) {
 }
 
 /**
+ * Repeatedly generates candidate disambiguated repository file paths until
+ * one is found that does not collide with any other item in the sync queue.
+ *
+ * @param {Array<import('../models/types.js').QueueItem>} syncQueue
+ * @param {string} basePath
+ * @param {string} slug
+ * @param {string} currentItemId
+ * @returns {string}
+ */
+export function findUniqueRepoFilePath(syncQueue, basePath, slug, currentItemId) {
+  const safeBase = sanitizeRepoFilePath(basePath);
+  if (!safeBase) return '';
+
+  const firstCandidate = disambiguateRepoFilePath(safeBase, slug);
+  if (firstCandidate && !findDestinationPathConflict(syncQueue, firstCandidate, currentItemId)) {
+    return firstCandidate;
+  }
+
+  const rootPath = firstCandidate || safeBase;
+  const lastSlash = rootPath.lastIndexOf('/');
+  const dir = lastSlash !== -1 ? rootPath.slice(0, lastSlash + 1) : '';
+  const filename = lastSlash !== -1 ? rootPath.slice(lastSlash + 1) : rootPath;
+  const lastDot = filename.lastIndexOf('.');
+  const baseName = lastDot > 0 ? filename.slice(0, lastDot) : filename;
+  const ext = lastDot > 0 ? filename.slice(lastDot) : '';
+
+  for (let counter = 2; counter <= 1000; counter++) {
+    const suffix = `_${counter}`;
+    const maxBaseLen = Math.max(1, 255 - dir.length - ext.length - suffix.length);
+    const trimmedBase = baseName.slice(0, maxBaseLen);
+    const candidate = `${dir}${trimmedBase}${suffix}${ext}`;
+    if (sanitizeRepoFilePath(candidate) && !findDestinationPathConflict(syncQueue, candidate, currentItemId)) {
+      return candidate;
+    }
+  }
+
+  return firstCandidate || safeBase;
+}
+
+/**
  * Sanitizes a user-provided relative repository file path.
  * Strips leading/trailing slashes, backslashes, rejects path traversal ('..'),
- * hidden/dot-prefixed segments (e.g. '.github', '.git', '.env'), and control chars.
+ * hidden/dot-prefixed segments (e.g. '.github', '.git', '.env'), reserved chars, and control chars.
  *
  * @param {string} rawPath - Raw path string.
  * @returns {string} Clean relative path, or empty string if invalid.
  */
 export function sanitizeRepoFilePath(rawPath) {
   if (!rawPath || typeof rawPath !== 'string') return '';
-  if (/[\x00-\x1f\x7f]/.test(rawPath)) return '';
+  if (/[\x00-\x1f\x7f<>:"|?*]/.test(rawPath)) return '';
   const normalized = rawPath.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
   if (!normalized || normalized.length > 255) return '';
   const segments = normalized.split('/').filter(Boolean);
-  if (segments.length === 0 || segments.some(seg => seg === '.' || seg === '..' || seg.startsWith('.'))) {
+  if (
+    segments.length === 0 ||
+    segments.some(seg => seg === '.' || seg === '..' || seg.startsWith('.') || seg.length > 180)
+  ) {
     return '';
   }
   return segments.join('/');

@@ -10,7 +10,8 @@ import {
   sanitizeRepoFilePath,
   encodeRepoFilePath,
   findDestinationPathConflict,
-  disambiguateRepoFilePath
+  disambiguateRepoFilePath,
+  findUniqueRepoFilePath
 } from '../../src/utils/path.js';
 
 describe('path.js utility tests', () => {
@@ -166,9 +167,15 @@ describe('path.js utility tests', () => {
       expect(sanitizePlatformUrl('https://evil.com/leetcode.com/problems/two-sum/', 'leetcode')).toBe('');
       expect(sanitizePlatformUrl('//evil.com/phish', 'gfg')).toBe('');
     });
+    it('should reject untrusted subdomains on allowed platform domains', () => {
+      expect(sanitizePlatformUrl('https://evil.leetcode.com/problems/two-sum/', 'leetcode')).toBe('');
+      expect(sanitizePlatformUrl('https://phish.geeksforgeeks.org/problems/test/1', 'gfg')).toBe('');
+      expect(sanitizePlatformUrl('https://www.leetcode.com/problems/two-sum/', 'leetcode'))
+        .toBe('https://www.leetcode.com/problems/two-sum/');
+    });
   });
 
-  describe('findDestinationPathConflict & disambiguateRepoFilePath', () => {
+  describe('findDestinationPathConflict, disambiguateRepoFilePath & findUniqueRepoFilePath', () => {
     it('should detect destination path conflicts with a different problem id', () => {
       const queue = [
         {
@@ -209,6 +216,22 @@ describe('path.js utility tests', () => {
       // Idempotent if already suffixed
       expect(disambiguateRepoFilePath('GFG/Medium/0_TwoSum_two-sum-ii.cpp', 'two-sum-ii'))
         .toBe('GFG/Medium/0_TwoSum_two-sum-ii.cpp');
+    });
+
+    it('should loop until a truly unique path is found when disambiguated paths also collide', () => {
+      const queue = [
+        { id: 'gfg-a-cpp', payload: { id: 'gfg-a-cpp', customPath: 'GFG/Medium/0_TwoSum.cpp' } },
+        { id: 'gfg-b-cpp', payload: { id: 'gfg-b-cpp', customPath: 'GFG/Medium/0_TwoSum_two-sum-c.cpp' } },
+        { id: 'gfg-c2-cpp', payload: { id: 'gfg-c2-cpp', customPath: 'GFG/Medium/0_TwoSum_two-sum-c_2.cpp' } }
+      ];
+      // @ts-ignore
+      const unique = findUniqueRepoFilePath(queue, 'GFG/Medium/0_TwoSum.cpp', 'two-sum-c', 'gfg-c-cpp');
+      expect(unique).toBe('GFG/Medium/0_TwoSum_two-sum-c_3.cpp');
+    });
+
+    it('should reject reserved filename characters in sanitizeRepoFilePath', () => {
+      expect(sanitizeRepoFilePath('LeetCode/Easy/two:sum?.cpp')).toBe('');
+      expect(sanitizeRepoFilePath('LeetCode/Easy/two*sum.cpp')).toBe('');
     });
   });
 });

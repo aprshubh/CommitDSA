@@ -12,22 +12,33 @@ import {
   sanitizeRepoFilePath,
   sanitizePlatformUrl,
   findDestinationPathConflict,
-  disambiguateRepoFilePath
+  findUniqueRepoFilePath
 } from '../utils/path.js';
 
 const log = Logger.prototype.child ? new Logger().child('App') : new Logger('App');
 
-const ALLOWED_SENDER_HOSTS = [
+const ALLOWED_LEETCODE_HOSTS = new Set([
   'leetcode.com',
+  'www.leetcode.com'
+]);
+
+const ALLOWED_GFG_HOSTS = new Set([
+  'geeksforgeeks.org',
   'www.geeksforgeeks.org',
   'practice.geeksforgeeks.org'
-];
+]);
+
+const ALLOWED_SENDER_HOSTS = new Set([
+  ...ALLOWED_LEETCODE_HOSTS,
+  ...ALLOWED_GFG_HOSTS
+]);
 
 function isExtensionPageSender(sender) {
   if (!sender || sender.id !== chrome.runtime.id) return false;
   if (sender.tab) return false;
+  if (typeof sender.url !== 'string' || !sender.url) return false;
   const extOrigin = chrome.runtime.getURL('');
-  return !sender.url || sender.url.startsWith(extOrigin);
+  return sender.url.startsWith(extOrigin);
 }
 
 function isAllowedPlatformSender(sender) {
@@ -37,12 +48,68 @@ function isAllowedPlatformSender(sender) {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     const host = parsed.hostname.toLowerCase();
-    return ALLOWED_SENDER_HOSTS.some(
-      (allowed) => host === allowed || (allowed === 'leetcode.com' && host.endsWith('.leetcode.com'))
-    );
+    return ALLOWED_SENDER_HOSTS.has(host);
   } catch (e) {
     return false;
   }
+}
+
+/**
+ * Ensures a content-script sender's tab hostname matches the claimed platform ID
+ * so a compromised page on one platform cannot spoof submissions for another.
+ *
+ * @param {any} sender
+ * @param {string} platformId - Normalized lowercase platform ID ('leetcode' | 'gfg')
+ * @returns {boolean}
+ */
+function senderMatchesPlatform(sender, platformId) {
+  if (isExtensionPageSender(sender)) return true;
+  const rawUrl = sender?.tab?.url || sender?.url || '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (platformId === 'leetcode') {
+      return ALLOWED_LEETCODE_HOSTS.has(host);
+    }
+    if (platformId === 'gfg') {
+      return ALLOWED_GFG_HOSTS.has(host);
+    }
+    return false;
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * Checks whether the given platform is currently enabled in user settings.
+ *
+ * @param {string} platformId
+ * @returns {Promise<boolean>}
+ */
+async function isPlatformEnabled(platformId) {
+  const data = await StorageService.get('enabledPlatforms');
+  const enabled = Array.isArray(data.enabledPlatforms)
+    ? data.enabledPlatforms
+    : ['leetcode', 'gfg'];
+  return enabled.includes(platformId.toLowerCase());
+}
+
+/**
+ * Maps recognized GFG difficulty labels to stat counter keys.
+ * Returns null when difficulty is missing or unrecognized so local estimates aren't corrupted.
+ *
+ * @param {any} rawDifficulty
+ * @returns {'basic' | 'easy' | 'medium' | 'hard' | null}
+ */
+function resolveGfgStatCategory(rawDifficulty) {
+  if (typeof rawDifficulty !== 'string') return null;
+  const diff = rawDifficulty.trim().toLowerCase();
+  if (diff === 'school' || diff === 'basic') return 'basic';
+  if (diff === 'easy') return 'easy';
+  if (diff === 'medium') return 'medium';
+  if (diff === 'hard') return 'hard';
+  return null;
 }
 
 /**
@@ -66,7 +133,7 @@ function validateSubmissionPayload(raw) {
   if (!code.trim() || code.length > 1_000_000) return null;
 
   const title = (typeof raw.title === 'string' ? raw.title.trim().slice(0, 220) : '') || slug;
-  const difficulty = (typeof raw.difficulty === 'string' ? raw.difficulty.trim().slice(0, 40) : '') || 'Medium';
+  const difficulty = (typeof raw.difficulty === 'string' ? raw.difficulty.trim().slice(0, 40) : '') || 'Unknown';
 
   let customPath;
   if (raw.customPath !== undefined && raw.customPath !== null && raw.customPath !== '') {
@@ -74,6 +141,18 @@ function validateSubmissionPayload(raw) {
     if (!safeCustom) return null;
     customPath = safeCustom;
   }
+  const allowOverwrite = Boolean(customPath && raw.allowOverwrite === true);
+
+  const rawMeta = raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {};
+  const submissionId = typeof rawMeta.submissionId === 'string' || typeof rawMeta.submissionId === 'number'
+    ? String(rawMeta.submissionId).trim().slice(0, 80)
+    : '';
+  const metadata = {
+    ...(submissionId ? { submissionId } : {}),
+    ...(typeof rawMeta.runtime === 'string' ? { runtime: rawMeta.runtime.trim().slice(0, 40) } : {}),
+    ...(typeof rawMeta.memory === 'string' ? { memory: rawMeta.memory.trim().slice(0, 40) } : {}),
+    sourceVerified: rawMeta.sourceVerified === true
+  };
 
   return {
     id: `${normalizedPlatform}-${slug}-${language.toLowerCase()}`,
@@ -88,8 +167,9 @@ function validateSubmissionPayload(raw) {
     code,
     url: sanitizePlatformUrl(raw.url, normalizedPlatform),
     solvedAt: typeof raw.solvedAt === 'number' ? raw.solvedAt : Date.now(),
-    metadata: raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {},
-    ...(customPath ? { customPath } : {})
+    metadata,
+    ...(customPath ? { customPath } : {}),
+    ...(allowOverwrite ? { allowOverwrite: true } : {})
   };
 }
 
@@ -114,14 +194,15 @@ const PLATFORM_MATCHES = {
 
 let contentScriptUpdateQueue = Promise.resolve();
 
-async function getRegisteredScriptIds() {
+async function ensureContentScriptRegistered(scriptConfig, label) {
   const registered = await chrome.scripting.getRegisteredContentScripts();
-  return registered.map(script => script.id);
-}
-
-async function registerContentScriptIfMissing(scriptConfig, label) {
-  const registeredIds = await getRegisteredScriptIds();
-  if (registeredIds.includes(scriptConfig.id)) return;
+  const existing = registered.find(script => script.id === scriptConfig.id);
+  if (existing) {
+    if (existing.runAt === scriptConfig.runAt) {
+      return;
+    }
+    await chrome.scripting.unregisterContentScripts({ ids: [scriptConfig.id] });
+  }
 
   try {
     await chrome.scripting.registerContentScripts([scriptConfig]);
@@ -137,7 +218,7 @@ async function registerContentScriptIfMissing(scriptConfig, label) {
 
 /**
  * Dynamically registers or unregisters content and injection scripts for enabled platforms.
- * 
+ *
  * @param {Array<string>} enabled - List of enabled platform IDs.
  */
 async function updateContentScripts(enabled) {
@@ -155,28 +236,30 @@ async function applyContentScripts(enabled) {
       const matches = PLATFORM_MATCHES[platformId];
 
       if (enabled.includes(platformId)) {
-        await registerContentScriptIfMissing({
+        await ensureContentScriptRegistered(
+          {
             id: scriptId,
             js: ['content/content.js'],
-            matches: matches,
-            runAt: 'document_idle',
+            matches,
+            runAt: 'document_start',
             world: 'ISOLATED'
           },
           `ISOLATED content script for platform: ${platformId}`
         );
 
-        await registerContentScriptIfMissing({
+        await ensureContentScriptRegistered(
+          {
             id: injectId,
             js: [`platforms/${platformId}/inject.js`],
-            matches: matches,
+            matches,
             runAt: 'document_start',
             world: 'MAIN'
           },
           `MAIN world injection script for platform: ${platformId}`
         );
       } else {
-        const registeredIds = await getRegisteredScriptIds();
-        // Clean up scripts for disabled platforms
+        const registered = await chrome.scripting.getRegisteredContentScripts();
+        const registeredIds = registered.map(script => script.id);
         const toClean = [];
         if (registeredIds.includes(scriptId)) toClean.push(scriptId);
         if (registeredIds.includes(injectId)) toClean.push(injectId);
@@ -193,7 +276,7 @@ async function applyContentScripts(enabled) {
 
 /**
  * Synchronizes background alarms based on enabled platforms.
- * 
+ *
  * @param {Array<string>} enabled - List of enabled platform IDs.
  */
 async function updateAlarms(enabled) {
@@ -218,7 +301,7 @@ async function updateAlarms(enabled) {
 
 // ─── Storage Migrations ──────────────────────────────────────────────────────
 
-const LATEST_STORAGE_VERSION = 2;
+const LATEST_STORAGE_VERSION = 3;
 
 const migrations = {
   1: async () => {
@@ -229,6 +312,15 @@ const migrations = {
     if (!data.enabledPlatforms) updates.enabledPlatforms = ['leetcode', 'gfg'];
     if (Object.keys(updates).length > 0) {
       await StorageService.set(updates);
+    }
+  },
+  2: async () => {
+    log.info('Running migration: v2 -> v3 (pruning completed source code)');
+    await QueueService.sanitizeCompletedQueueItems();
+    const { lastSolvedSubmission } = await StorageService.get('lastSolvedSubmission');
+    if (lastSolvedSubmission && typeof lastSolvedSubmission === 'object' && 'code' in lastSolvedSubmission) {
+      const { code: _omitted, ...metaOnly } = lastSolvedSubmission;
+      await StorageService.set({ lastSolvedSubmission: metaOnly });
     }
   }
 };
@@ -258,13 +350,26 @@ export function registerListeners() {
     });
   }
 
-  // 1. Storage Change Listener
+  // 1. Storage Change Listener (platform script sync + automatic queue resume on GitHub config save)
   chrome.storage.onChanged.addListener(async (changes, areaName) => {
-    if (areaName === 'local' && changes.enabledPlatforms) {
+    if (areaName !== 'local') return;
+
+    if (changes.enabledPlatforms) {
       const active = changes.enabledPlatforms.newValue || ['leetcode', 'gfg'];
       log.info('Platform configurations changed. Re-synchronizing script rules.');
       await updateContentScripts(active);
       await updateAlarms(active);
+    }
+
+    if (changes.githubToken || changes.githubRepo || changes.githubBranch || changes.githubEnabled) {
+      try {
+        await QueueService.onGitHubConfigUpdated({
+          tokenChanged: Boolean(changes.githubToken),
+          repoChanged: Boolean(changes.githubRepo || changes.githubBranch)
+        });
+      } catch (err) {
+        log.error('Failed to resume queue after GitHub configuration change:', err);
+      }
     }
   });
 
@@ -323,7 +428,14 @@ export function registerListeners() {
           syncMode: res.syncMode === 'auto' ? 'auto' : 'manual'
         });
       });
-      return true; // async reply
+      return true;
+    }
+
+    if (type === 'GET_THEME') {
+      StorageService.get('theme').then(res => {
+        sendResponse({ theme: res.theme === 'dark' ? 'dark' : 'light' });
+      }).catch(() => sendResponse({ theme: 'light' }));
+      return true;
     }
 
     if (type === 'NETWORK_ONLINE') {
@@ -348,47 +460,54 @@ export function registerListeners() {
       }
       const platform = typeof solvedProblem.platform === 'string' ? solvedProblem.platform.toLowerCase() : '';
       const slug = typeof solvedProblem.slug === 'string' ? solvedProblem.slug.trim() : '';
-      if (platform === 'leetcode' && slug && /^[a-zA-Z0-9-_]{1,160}$/.test(slug)) {
-        const query = `
-          query questionTitle($titleSlug: String!) {
-            question(titleSlug: $titleSlug) {
-              questionFrontendId
-              title
-              difficulty
+
+      if (!['leetcode', 'gfg'].includes(platform) || !senderMatchesPlatform(sender, platform)) {
+        sendResponse({ disabled: true });
+        return false;
+      }
+
+      (async () => {
+        if (!(await isPlatformEnabled(platform))) {
+          sendResponse({ disabled: true });
+          return;
+        }
+
+        if (platform === 'leetcode' && slug && /^[a-zA-Z0-9-_]{1,160}$/.test(slug)) {
+          const query = `
+            query questionTitle($titleSlug: String!) {
+              question(titleSlug: $titleSlug) {
+                questionFrontendId
+                title
+                difficulty
+              }
             }
-          }
-        `;
-        fetch('https://leetcode.com/graphql/', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Referer': 'https://leetcode.com'
-          },
-          body: JSON.stringify({
-            query,
-            variables: { titleSlug: slug }
-          })
-        })
-          .then(res => {
+          `;
+          try {
+            const res = await fetch('https://leetcode.com/graphql/', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Referer': 'https://leetcode.com'
+              },
+              body: JSON.stringify({
+                query,
+                variables: { titleSlug: slug }
+              })
+            });
             if (!res.ok) throw new Error(`HTTP ${res.status}`);
-            return res.json();
-          })
-          .then(result => {
+            const result = await res.json();
             const question = result.data?.question;
             if (question && question.questionFrontendId) {
               solvedProblem.title = `${question.questionFrontendId}. ${question.title}`;
               solvedProblem.difficulty = question.difficulty;
             }
-            sendResponse(solvedProblem);
-          })
-          .catch(err => {
+          } catch (err) {
             log.warn(`Failed to enrich LeetCode details for slug ${slug}:`, err);
-            sendResponse(solvedProblem);
-          });
-      } else {
+          }
+        }
         sendResponse(solvedProblem);
-      }
-      return true; // async response
+      })();
+      return true;
     }
 
     if (type === 'FORCE_RUN_QUEUE') {
@@ -421,7 +540,7 @@ export function registerListeners() {
       }
       const syncPath = getSyncPath(p.platform, p.difficulty || 'Medium', p.title, p.language || 'cpp', p.slug || '');
       sendResponse(syncPath);
-      return false; // synchronous reply
+      return false;
     }
 
     if (type === 'CHECK_PATH_CONFLICT') {
@@ -441,7 +560,7 @@ export function registerListeners() {
           sendResponse({
             conflict: true,
             conflictingTitle: conflictItem.payload?.title || conflictItem.id,
-            suggestedPath: disambiguateRepoFilePath(safePath, p.slug || '')
+            suggestedPath: findUniqueRepoFilePath(syncQueue, safePath, p.slug || '', p.id || '')
           });
         } else {
           sendResponse({ conflict: false });
@@ -456,11 +575,55 @@ export function registerListeners() {
         sendResponse({ success: false, error: 'Invalid submission payload or destination path.' });
         return false;
       }
+
+      const platformId = validated.platform.toLowerCase();
+      if (!senderMatchesPlatform(sender, platformId)) {
+        sendResponse({ success: false, error: 'Sender origin does not match submission platform.' });
+        return false;
+      }
+
+      const isAutoSync = Boolean(request.autoSync);
+
       (async () => {
         try {
-          // Best-effort refresh of real platform stats so README stays accurate
-          const platformId = validated.platform.toLowerCase();
+          if (!(await isPlatformEnabled(platformId))) {
+            sendResponse({ success: false, disabled: true, error: `Platform "${platformId}" is disabled.` });
+            return;
+          }
+
           const platformService = platforms[platformId];
+
+          // Independently validate accepted submission status & source before automatic uploads
+          if (isAutoSync) {
+            if (!platformService || typeof platformService.verifyAcceptedSubmission !== 'function') {
+              sendResponse({ success: false, error: 'Auto-sync verification unavailable for platform.' });
+              return;
+            }
+            const verification = await platformService.verifyAcceptedSubmission(validated);
+            if (!verification || !verification.verified) {
+              log.warn(`Rejected unverified auto-sync for ${validated.id}: ${verification?.reason || 'unknown'}`);
+              sendResponse({
+                success: false,
+                error: verification?.reason || 'Submission could not be independently verified for auto-sync.'
+              });
+              return;
+            }
+            if (typeof verification.code === 'string' && verification.code.trim()) {
+              validated.code = verification.code;
+            }
+            if (typeof verification.language === 'string' && verification.language.trim()) {
+              validated.language = verification.language.trim();
+              validated.id = `${platformId}-${validated.slug}-${validated.language.toLowerCase()}`;
+            }
+            if (typeof verification.title === 'string' && verification.title.trim()) {
+              validated.title = verification.title.trim();
+            }
+            if (typeof verification.difficulty === 'string' && verification.difficulty.trim()) {
+              validated.difficulty = verification.difficulty.trim();
+            }
+          }
+
+          // Best-effort refresh of real platform stats so README stays accurate
           if (platformService && typeof platformService.fetchUserStats === 'function') {
             try {
               const cfg = await StorageService.get([`${platformService.storagePrefix}_username`]);
@@ -481,12 +644,14 @@ export function registerListeners() {
           if (item && item.status === QUEUE_STATUS.FAILED) {
             sendResponse({
               success: false,
+              status: QUEUE_STATUS.FAILED,
               error: item.error?.message || 'Failed to push to GitHub.'
             });
             return;
           }
-          const isQueued = item && item.status !== QUEUE_STATUS.COMPLETED;
-          sendResponse({ success: true, queued: Boolean(isQueued) });
+          const resolvedStatus = item?.status || QUEUE_STATUS.COMPLETED;
+          const isQueued = resolvedStatus !== QUEUE_STATUS.COMPLETED;
+          sendResponse({ success: true, queued: Boolean(isQueued), status: resolvedStatus });
         } catch (err) {
           sendResponse({ success: false, error: err.message });
         }
@@ -511,62 +676,78 @@ export function registerListeners() {
         sendResponse({ success: false, error: 'Unsupported platform' });
         return false;
       }
-      const todayStr = getActiveDateString(platformId);
+      if (!senderMatchesPlatform(sender, platformId)) {
+        sendResponse({ success: false, error: 'Sender origin mismatch' });
+        return false;
+      }
 
-      const completedKey = `${platformId}_completedDates`;
-      const solvedSlugsKey = `${platformId}_solvedSlugs`;
-      const solvedKey = `${platformId}_solvedStats`;
-      const dailyQuestionKey = `${platformId}_dailyQuestion`;
+      (async () => {
+        try {
+          if (!(await isPlatformEnabled(platformId))) {
+            sendResponse({ success: false, disabled: true, error: 'Platform is disabled' });
+            return;
+          }
 
-      StorageService.updateMany(
-        [completedKey, solvedSlugsKey, solvedKey, dailyQuestionKey],
-        (data) => {
-          const completedDates = Array.isArray(data[completedKey]) ? [...data[completedKey]] : [];
-          const solvedSlugs = Array.isArray(data[solvedSlugsKey]) ? [...data[solvedSlugsKey]] : [];
-          const solvedStats = data[solvedKey]
-            ? { ...data[solvedKey] }
-            : { total: 0, easy: 0, medium: 0, hard: 0 };
+          const todayStr = getActiveDateString(platformId);
+          const completedKey = `${platformId}_completedDates`;
+          const solvedSlugsKey = `${platformId}_solvedSlugs`;
+          const solvedKey = `${platformId}_solvedStats`;
+          const dailyQuestionKey = `${platformId}_dailyQuestion`;
+          const lastSyncTimeKey = platformId === 'leetcode' ? 'lastSyncTime' : 'lastGfgSyncTime';
 
-          const todayPotd = data[dailyQuestionKey];
-          const shouldMarkCompleted = Boolean(
-            todayPotd &&
-            todayPotd.date === todayStr &&
-            todayPotd.titleSlug &&
-            todayPotd.titleSlug === solvedProblem.slug
+          const { code: _omittedCode, ...lastSolvedMeta } = solvedProblem;
+
+          await StorageService.updateMany(
+            [completedKey, solvedSlugsKey, solvedKey, dailyQuestionKey],
+            (data) => {
+              const completedDates = Array.isArray(data[completedKey]) ? [...data[completedKey]] : [];
+              const solvedSlugs = Array.isArray(data[solvedSlugsKey]) ? [...data[solvedSlugsKey]] : [];
+              const solvedStats = data[solvedKey]
+                ? { ...data[solvedKey] }
+                : { total: 0, easy: 0, medium: 0, hard: 0 };
+
+              const todayPotd = data[dailyQuestionKey];
+              const shouldMarkCompleted = Boolean(
+                todayPotd &&
+                todayPotd.date === todayStr &&
+                todayPotd.titleSlug &&
+                todayPotd.titleSlug === solvedProblem.slug
+              );
+
+              if (shouldMarkCompleted && !completedDates.includes(todayStr)) {
+                completedDates.push(todayStr);
+              }
+
+              // Invalidate dashboard cache so opening popup shortly after a solve fetches fresh stats
+              const updates = {
+                [completedKey]: completedDates,
+                [lastSyncTimeKey]: 0,
+                lastSolvedSubmission: lastSolvedMeta
+              };
+
+              if (platformId !== 'leetcode' && !solvedSlugs.includes(solvedProblem.slug)) {
+                const category = resolveGfgStatCategory(solvedProblem.difficulty);
+                if (category) {
+                  solvedSlugs.push(solvedProblem.slug);
+                  solvedStats[category] = (solvedStats[category] || 0) + 1;
+                  solvedStats.total = (solvedStats.total || 0) + 1;
+                  solvedStats.isEstimate = true;
+                  solvedStats.lastUpdated = Date.now();
+                  updates[solvedSlugsKey] = solvedSlugs;
+                  updates[solvedKey] = solvedStats;
+                }
+              }
+
+              return updates;
+            }
           );
 
-          if (shouldMarkCompleted && !completedDates.includes(todayStr)) {
-            completedDates.push(todayStr);
-          }
-
-          if (platformId !== 'leetcode' && !solvedSlugs.includes(solvedProblem.slug)) {
-            solvedSlugs.push(solvedProblem.slug);
-
-            const diff = (solvedProblem.difficulty || 'medium').toLowerCase().trim();
-            let category = 'easy';
-            if (diff === 'medium') category = 'medium';
-            else if (diff === 'hard') category = 'hard';
-            else if (diff === 'basic' || diff === 'school') category = 'basic';
-
-            solvedStats[category] = (solvedStats[category] || 0) + 1;
-            solvedStats.total = (solvedStats.total || 0) + 1;
-            solvedStats.lastUpdated = Date.now();
-          }
-
-          const updates = { [completedKey]: completedDates };
-          if (platformId !== 'leetcode') {
-            updates[solvedSlugsKey] = solvedSlugs;
-            updates[solvedKey] = solvedStats;
-          }
-
-          return updates;
-        }
-      )
-        .then(() => sendResponse({ success: true }))
-        .catch(err => {
+          sendResponse({ success: true });
+        } catch (err) {
           log.error('Failed to register local solve:', err);
           sendResponse({ success: false, error: err.message });
-        });
+        }
+      })();
       return true;
     }
 
@@ -580,7 +761,7 @@ export function registerListeners() {
       const service = platforms[normalizedPlatform];
       if (!service) {
         sendResponse({ error: `Unsupported platform: ${platformId}` });
-        return;
+        return false;
       }
 
       const completedKey = `${service.storagePrefix}_completedDates`;
@@ -605,7 +786,7 @@ export function registerListeners() {
           sendResponse({
             dailyQuestion: challengeData.dailyQuestion,
             completedDates: challengeData.completedDates,
-            solvedStats: solvedStats
+            solvedStats
           });
         }).catch(err => {
           log.warn(`Fresh sync failed for: ${platformId}`, err);
@@ -639,6 +820,8 @@ export function registerListeners() {
       }
       return true;
     }
+
+    return false;
   });
 }
 
@@ -646,7 +829,16 @@ export function registerListeners() {
 
 export async function initializeApp() {
   log.info('Initializing CommitDSA runtime...');
-  
+
+  // 0. Restrict chrome.storage.local (containing githubToken) to trusted extension contexts only
+  if (typeof chrome !== 'undefined' && chrome.storage?.local?.setAccessLevel) {
+    try {
+      await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+    } catch (err) {
+      log.warn('Failed to restrict chrome.storage.local access level:', err);
+    }
+  }
+
   // 1. Run migrations first
   await runMigrations();
 

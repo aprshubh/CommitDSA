@@ -86,7 +86,10 @@ export const GfgService = {
       let totalSolved = local.total || 0;
       let score = local.score || 0;
       let rank = local.rank || 0;
-      let apiSuccess = false;
+      let profileSuccess = false;
+      let submissionsApiSuccess = false;
+      /** @type {string[] | null} */
+      let authoritativeSlugs = null;
 
       // 1. Scraping profile for score and rank
       try {
@@ -97,7 +100,7 @@ export const GfgService = {
           const scoreMatch = html.match(/\\?"score\\?"\s*:\s*(\d+)/);
           if (scoreMatch && scoreMatch[1]) {
             score = parseInt(scoreMatch[1], 10);
-            apiSuccess = true;
+            profileSuccess = true;
           }
           
           const rankMatch = html.match(/\\?"pod_solved_global_rank\\?"\s*:\s*(\d+)/) || 
@@ -130,14 +133,29 @@ export const GfgService = {
             hard = data.result.Hard ? Object.keys(data.result.Hard).length : 0;
             basic = (data.result.School ? Object.keys(data.result.School).length : 0) + 
                     (data.result.Basic ? Object.keys(data.result.Basic).length : 0);
-            apiSuccess = true;
+            submissionsApiSuccess = true;
+
+            const slugSet = new Set();
+            for (const bucket of ['School', 'Basic', 'Easy', 'Medium', 'Hard']) {
+              const group = data.result[bucket];
+              if (group && typeof group === 'object') {
+                for (const entry of Object.values(group)) {
+                  if (entry && typeof entry === 'object' && typeof entry.slug === 'string' && entry.slug.trim()) {
+                    slugSet.add(entry.slug.trim());
+                  }
+                }
+              }
+            }
+            if (slugSet.size > 0) {
+              authoritativeSlugs = Array.from(slugSet);
+            }
           }
         }
       } catch (e) {
         log.warn('Error fetching GFG stats from submissions API:', e);
       }
 
-      if (!apiSuccess) return null; // Fallback to cached data if both calls fail
+      if (!profileSuccess && !submissionsApiSuccess) return null; // Fallback to cached data if both calls fail
 
       const gfgStats = {
         username: activeUsername,
@@ -148,10 +166,23 @@ export const GfgService = {
         basic,
         rank,
         score,
+        isEstimate: submissionsApiSuccess ? false : Boolean(local.isEstimate),
+        ...(submissionsApiSuccess
+          ? { lastAuthoritativeSync: Date.now() }
+          : (local.lastAuthoritativeSync ? { lastAuthoritativeSync: local.lastAuthoritativeSync } : {})),
         lastUpdated: Date.now()
       };
       
-      await StorageService.set({ gfg_solvedStats: gfgStats });
+      const storageUpdates = { gfg_solvedStats: gfgStats };
+      if (authoritativeSlugs) {
+        const prevSlugsData = await StorageService.get('gfg_solvedSlugs');
+        const merged = new Set([
+          ...(Array.isArray(prevSlugsData.gfg_solvedSlugs) ? prevSlugsData.gfg_solvedSlugs : []),
+          ...authoritativeSlugs
+        ]);
+        storageUpdates.gfg_solvedSlugs = Array.from(merged);
+      }
+      await StorageService.set(storageUpdates);
       log.info('GFG stats merged:', gfgStats);
       return gfgStats;
       
@@ -159,5 +190,69 @@ export const GfgService = {
       log.warn('Error in fetchUserStats:', e);
     }
     return null;
+  },
+
+  /**
+   * Validates an accepted GeeksforGeeks submission before auto-syncing.
+   * Requires exact submission-ID correlation and cross-checks against GFG's user submissions API when reachable.
+   *
+   * @param {import('../../models/types.js').SolvedProblem} solvedProblem
+   * @returns {Promise<{ verified: boolean, reason?: string, code?: string }>}
+   */
+  async verifyAcceptedSubmission(solvedProblem) {
+    const meta = solvedProblem?.metadata || {};
+    const rawId = meta.submissionId;
+    const submissionId = rawId !== undefined && rawId !== null ? String(rawId).trim() : '';
+
+    if (!submissionId || !/^[A-Za-z0-9_-]{1,80}$/.test(submissionId)) {
+      return { verified: false, reason: 'Missing or invalid GFG submission ID.' };
+    }
+    if (meta.sourceVerified !== true) {
+      return { verified: false, reason: 'GFG submission source could not be strictly correlated.' };
+    }
+
+    try {
+      const url = `https://practiceapi.geeksforgeeks.org/api/latest/problems/${encodeURIComponent(solvedProblem.slug)}/submissions/user/`;
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { 'Accept': 'application/json' },
+        credentials: 'include'
+      });
+
+      if (res.ok) {
+        const data = await res.json();
+        const list = Array.isArray(data?.results?.submissions)
+          ? data.results.submissions
+          : (Array.isArray(data?.results) ? data.results : (Array.isArray(data?.submissions) ? data.submissions : null));
+
+        if (Array.isArray(list)) {
+          const match = list.find((entry) => {
+            const id = entry?.sub_id ?? entry?.submission_id ?? entry?.id;
+            return id !== undefined && id !== null && String(id) === submissionId;
+          });
+
+          if (!match) {
+            return { verified: false, reason: 'Submission ID not found in GFG user submissions.' };
+          }
+
+          const statusRaw = String(match.status ?? match.sub_status ?? match.verdict ?? match.view_mode ?? '').toLowerCase();
+          if (statusRaw && /\b(wrong|error|tle|failed|incorrect|compilation)\b/.test(statusRaw)) {
+            return { verified: false, reason: 'GFG submission is not marked accepted on server.' };
+          }
+
+          const serverCode = typeof match.user_code === 'string' && match.user_code.trim()
+            ? match.user_code
+            : (typeof match.source_code === 'string' && match.source_code.trim() ? match.source_code : undefined);
+
+          return { verified: true, ...(serverCode ? { code: serverCode } : {}) };
+        }
+      } else if (res.status === 401 || res.status === 403) {
+        return { verified: false, reason: 'Not authenticated on GeeksforGeeks.' };
+      }
+    } catch (e) {
+      log.warn('GFG submission endpoint check unavailable, relying on correlated submission token:', e);
+    }
+
+    return { verified: true };
   }
 };

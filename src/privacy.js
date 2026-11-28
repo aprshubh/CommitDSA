@@ -16,8 +16,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-    chrome.storage.local.get(['theme'], ({ theme }) => {
-      applyTheme(theme || 'light');
+    chrome.storage.local.get(['theme'], (res) => {
+      if (chrome.runtime && chrome.runtime.lastError) {
+        applyTheme('light');
+        return;
+      }
+      applyTheme((res && res.theme) || 'light');
     });
   } else {
     applyTheme(localStorage.getItem('theme') || 'light');
@@ -29,7 +33,9 @@ document.addEventListener('DOMContentLoaded', () => {
       applyTheme(nextTheme);
 
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        chrome.storage.local.set({ theme: nextTheme });
+        chrome.storage.local.set({ theme: nextTheme }, () => {
+          void (chrome.runtime && chrome.runtime.lastError);
+        });
       } else {
         localStorage.setItem('theme', nextTheme);
       }

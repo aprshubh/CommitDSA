@@ -1,6 +1,13 @@
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 import { SyncService } from '../../src/services/SyncService.js';
-import { InvalidTokenError, RateLimitError } from '../../src/utils/errors.js';
+import {
+  InvalidTokenError,
+  InsufficientPermissionsError,
+  SsoRequiredError,
+  RateLimitError,
+  InvalidPathError,
+  ServerError
+} from '../../src/utils/errors.js';
 
 // Setup global mock for fetch
 global.fetch = vi.fn();
@@ -197,7 +204,7 @@ describe('SyncService README update tests', () => {
     ).rejects.toBeInstanceOf(RateLimitError);
   });
 
-  it('should classify non-rate-limit HTTP 403 as InvalidTokenError', async () => {
+  it('should classify non-rate-limit HTTP 403 as InsufficientPermissionsError and SSO 403 as SsoRequiredError', async () => {
     // @ts-ignore
     fetch.mockResolvedValueOnce({
       ok: false,
@@ -211,7 +218,63 @@ describe('SyncService README update tests', () => {
         { path: 'LeetCode/Easy/1_TwoSum.cpp', content: 'int main() {}', commitMessage: 'Sync' },
         config
       )
-    ).rejects.toBeInstanceOf(InvalidTokenError);
+    ).rejects.toBeInstanceOf(InsufficientPermissionsError);
+
+    // @ts-ignore
+    fetch.mockResolvedValueOnce({
+      ok: false,
+      status: 403,
+      headers: new Headers({ 'X-GitHub-SSO': 'required; url=https://github.com/orgs/test/sso' }),
+      json: async () => ({ message: 'Resource protected by organization SAML enforcement.' })
+    });
+
+    await expect(
+      SyncService.pushToGitHub(
+        { path: 'LeetCode/Easy/1_TwoSum.cpp', content: 'int main() {}', commitMessage: 'Sync' },
+        config
+      )
+    ).rejects.toBeInstanceOf(SsoRequiredError);
+  });
+
+  it('should skip redundant PUT commit when remote file content is already identical (idempotent push)', async () => {
+    const content = 'int main() { return 0; }\n';
+    // @ts-ignore
+    fetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        sha: 'same-sha',
+        encoding: 'base64',
+        content: btoa(content) + '\n'
+      })
+    });
+
+    const result = await SyncService.pushToGitHub(
+      { path: 'LeetCode/Easy/1_TwoSum.cpp', content, commitMessage: 'Sync' },
+      config
+    );
+    expect(result).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1); // Only GET, no redundant PUT
+  });
+
+  it('should skip redundant README PUT when generated stats block is unchanged', async () => {
+    // @ts-ignore
+    const expectedMd = SyncService._generatePortfolioMarkdown(platformStats) + '\n';
+    // @ts-ignore
+    fetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        sha: 'readme-same-sha',
+        encoding: 'base64',
+        content: btoa(unescape(encodeURIComponent(expectedMd)))
+      })
+    });
+
+    const details = await SyncService.updateReadmeWithDetails(platformStats, config);
+    expect(details.success).toBe(true);
+    expect(details.unchanged).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('should sanitize and URL-encode custom paths in pushToGitHub', async () => {
@@ -292,5 +355,102 @@ describe('SyncService README update tests', () => {
     const requestBody = JSON.parse(fetch.mock.calls[1][1].body);
     const updatedContent = decodeURIComponent(escape(atob(requestBody.content)));
     expect(updatedContent.startsWith(invertedReadme)).toBe(true);
+  });
+
+  it('should automatically re-fetch SHA and succeed when README PUT hits a 409 Conflict once', async () => {
+    const readmeV1 = '# Repo\n<!-- COMMITDSA_START -->\nold\n<!-- COMMITDSA_END -->\n';
+    const readmeV2 = '# Repo Updated\n<!-- COMMITDSA_START -->\nold\n<!-- COMMITDSA_END -->\n';
+
+    // Attempt 1: GET sha1 -> PUT returns 409 Conflict
+    // @ts-ignore
+    fetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ sha: 'sha-stale', content: btoa(readmeV1) })
+    });
+    // @ts-ignore
+    fetch.mockResolvedValueOnce({
+      ok: false,
+      status: 409,
+      json: async () => ({ message: 'README.md does not match sha-stale' })
+    });
+
+    // Attempt 2: GET sha2 -> PUT returns 200 OK
+    // @ts-ignore
+    fetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ sha: 'sha-fresh', content: btoa(readmeV2) })
+    });
+    // @ts-ignore
+    fetch.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({})
+    });
+
+    const details = await SyncService.updateReadmeWithDetails(platformStats, config);
+    expect(details.success).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(4);
+
+    // @ts-ignore
+    const secondPutBody = JSON.parse(fetch.mock.calls[3][1].body);
+    expect(secondPutBody.sha).toBe('sha-fresh');
+  });
+
+  it('should return structured retryable conflict failure when README 409 persists', async () => {
+    // @ts-ignore
+    fetch.mockResolvedValue({
+      ok: false,
+      status: 409,
+      json: async () => ({ message: 'Conflict' })
+    });
+    // Override GETs vs PUTs in order: GET ok, PUT 409, GET ok, PUT 409
+    // @ts-ignore
+    fetch
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ sha: 's1', content: btoa('# Hi') }) })
+      .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ message: 'Conflict' }) })
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ sha: 's2', content: btoa('# Hi') }) })
+      .mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ message: 'Conflict' }) });
+
+    const details = await SyncService.updateReadmeWithDetails(platformStats, config);
+    expect(details.success).toBe(false);
+    expect(details.status).toBe(409);
+    expect(details.reason).toBe('CONFLICT');
+    expect(details.retryable).toBe(true);
+  });
+
+  it('should classify HTTP 422 path errors as InvalidPathError and HTTP 500+ as ServerError', async () => {
+    // 422 Invalid path
+    // @ts-ignore
+    fetch.mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({}) });
+    // @ts-ignore
+    fetch.mockResolvedValueOnce({
+      ok: false,
+      status: 422,
+      json: async () => ({ message: 'path cannot contain invalid characters' })
+    });
+
+    await expect(
+      SyncService.pushToGitHub(
+        { path: 'LeetCode/Easy/1_TwoSum.cpp', content: 'int main() {}', commitMessage: 'Sync' },
+        config
+      )
+    ).rejects.toBeInstanceOf(InvalidPathError);
+
+    // 503 Service Unavailable
+    // @ts-ignore
+    fetch.mockResolvedValueOnce({
+      ok: false,
+      status: 503,
+      json: async () => ({ message: 'Service Unavailable' })
+    });
+
+    await expect(
+      SyncService.pushToGitHub(
+        { path: 'LeetCode/Easy/1_TwoSum.cpp', content: 'int main() {}', commitMessage: 'Sync' },
+        config
+      )
+    ).rejects.toBeInstanceOf(ServerError);
   });
 });

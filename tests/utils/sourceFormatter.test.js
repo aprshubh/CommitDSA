@@ -121,6 +121,15 @@ describe('sourceFormatter.js utility tests', () => {
       const unknown = formatSourceCode({ ...base, language: 'SomeNewLang', code: 'fn main() {}' });
       expect(unknown).not.toContain('bits/stdc++.h');
       expect(unknown).not.toContain('using namespace std;');
+
+      const fsharp = formatSourceCode({ ...base, language: 'fsharp', code: 'let x = 1' });
+      expect(fsharp).toMatch(/^\/\/ Problem Link/);
+      expect(fsharp).not.toContain('/**');
+
+      const ocaml = formatSourceCode({ ...base, language: 'ocaml', code: 'let x = 1;;' });
+      expect(ocaml).toMatch(/^\(\*\n \* Problem Link/);
+      expect(ocaml).toContain(' *)');
+      expect(ocaml).not.toContain('/**');
     });
 
     it('should sanitize comment-closing sequences and newlines in header metadata', () => {

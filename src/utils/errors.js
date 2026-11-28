@@ -7,7 +7,7 @@
 /**
  * Base custom operational error.
  */
-class OperationalError extends Error {
+export class OperationalError extends Error {
   /**
    * @param {string} message
    * @param {string} reasonCode
@@ -37,7 +37,7 @@ export class NetworkError extends OperationalError {
 }
 
 /**
- * Triggered when hitting platform/provider rate limits (HTTP 429).
+ * Triggered when hitting platform/provider rate limits (HTTP 429 / 403 rate limit).
  */
 export class RateLimitError extends OperationalError {
   /**
@@ -51,7 +51,21 @@ export class RateLimitError extends OperationalError {
 }
 
 /**
- * Triggered when the GitHub PAT is invalid or expired (HTTP 401/403).
+ * Triggered when GitHub returns a transient 5xx server error or transient SHA conflict.
+ */
+export class ServerError extends OperationalError {
+  /**
+   * @param {string} message
+   * @param {number} [status]
+   */
+  constructor(message = 'GitHub server error.', status = 500) {
+    super(message, 'SERVER_ERROR');
+    this.status = status;
+  }
+}
+
+/**
+ * Triggered when the GitHub PAT is invalid or expired (HTTP 401).
  */
 export class InvalidTokenError extends OperationalError {
   /**
@@ -59,6 +73,30 @@ export class InvalidTokenError extends OperationalError {
    */
   constructor(message = 'GitHub Personal Access Token is invalid or has expired.') {
     super(message, 'INVALID_TOKEN');
+  }
+}
+
+/**
+ * Triggered when the GitHub PAT lacks write/contents permissions for the target repository (HTTP 403).
+ */
+export class InsufficientPermissionsError extends OperationalError {
+  /**
+   * @param {string} message
+   */
+  constructor(message = 'GitHub token lacks required repository write permissions.') {
+    super(message, 'INSUFFICIENT_PERMISSIONS');
+  }
+}
+
+/**
+ * Triggered when the organization requires SAML SSO authorization for the token (HTTP 403).
+ */
+export class SsoRequiredError extends OperationalError {
+  /**
+   * @param {string} message
+   */
+  constructor(message = 'GitHub organization requires SAML SSO authorization for this token.') {
+    super(message, 'SSO_REQUIRED');
   }
 }
 
@@ -71,5 +109,18 @@ export class RepoNotFoundError extends OperationalError {
    */
   constructor(message = 'Target repository path not found.') {
     super(message, 'REPO_NOT_FOUND');
+  }
+}
+
+/**
+ * Triggered when the target file path inside the repository is invalid or rejected (HTTP 422).
+ * Not retried until the item's path is corrected.
+ */
+export class InvalidPathError extends OperationalError {
+  /**
+   * @param {string} message
+   */
+  constructor(message = 'Invalid repository destination file path.') {
+    super(message, 'INVALID_PATH');
   }
 }

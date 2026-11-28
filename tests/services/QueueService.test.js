@@ -41,9 +41,21 @@ vi.mock('../../src/services/SyncService.js', () => {
 
 // Import mock target after mocking SyncService
 import { SyncService } from '../../src/services/SyncService.js';
-import { QueueService, QUEUE_RETRY_ALARM } from '../../src/services/QueueService.js';
+import {
+  QueueService,
+  QUEUE_RETRY_ALARM,
+  MAX_COMPLETED_QUEUE_ITEMS,
+  computeCodeHash
+} from '../../src/services/QueueService.js';
 import { QUEUE_STATUS } from '../../src/utils/constants.js';
-import { InvalidTokenError, NetworkError, RateLimitError } from '../../src/utils/errors.js';
+import {
+  InvalidTokenError,
+  RepoNotFoundError,
+  InvalidPathError,
+  NetworkError,
+  RateLimitError,
+  ServerError
+} from '../../src/utils/errors.js';
 
 describe('QueueService tests', () => {
   beforeEach(() => {
@@ -383,7 +395,8 @@ describe('QueueService tests', () => {
     const queue = mockStore['syncQueue'];
     expect(queue.length).toBe(1);
     expect(queue[0].status).toBe(QUEUE_STATUS.COMPLETED);
-    expect(queue[0].payload.code).toBe('int main() { return 2; }');
+    expect(queue[0].payload.code).toBeUndefined();
+    expect(queue[0].codeHash).toBe(await computeCodeHash('int main() { return 2; }'));
   });
 
   it('should schedule a retry alarm when device is offline with pending items', async () => {
@@ -500,5 +513,343 @@ describe('QueueService tests', () => {
     expect(SyncService.pushToGitHub.mock.calls[0][0].path).toBe('GFG/Medium/0_TwoSum.cpp');
     // @ts-ignore
     expect(SyncService.pushToGitHub.mock.calls[1][0].path).toBe('GFG/Medium/0_TwoSum_prob-b.cpp');
+  });
+
+  it('should strip source code on completion, deduplicate via codeHash, and prune completed queue beyond limit', async () => {
+    // @ts-ignore
+    SyncService.pushToGitHub.mockResolvedValue(true);
+
+    const problem = {
+      id: 'leetcode-lru-cache-cpp',
+      title: '146. LRU Cache',
+      slug: 'lru-cache',
+      platform: 'LeetCode',
+      language: 'cpp',
+      difficulty: 'Medium',
+      topics: [],
+      code: 'class LRUCache { /* big solution */ };',
+      url: 'https://leetcode.com/problems/lru-cache/',
+      solvedAt: Date.now()
+    };
+
+    await QueueService.enqueue(problem);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    expect(mockStore['syncQueue'][0].status).toBe(QUEUE_STATUS.COMPLETED);
+    expect(mockStore['syncQueue'][0].payload.code).toBeUndefined();
+    expect(mockStore['syncQueue'][0].codeHash).toBe(await computeCodeHash(problem.code));
+
+    // Re-enqueuing identical code must skip duplicate upload using codeHash
+    await QueueService.enqueue(problem);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    expect(SyncService.pushToGitHub).toHaveBeenCalledTimes(1);
+
+    // Seed > MAX_COMPLETED_QUEUE_ITEMS completed entries and verify pruning keeps pending + bounded completed
+    const manyCompleted = Array.from({ length: MAX_COMPLETED_QUEUE_ITEMS + 25 }, (_, idx) => ({
+      id: `leetcode-old-${idx}-cpp`,
+      codeHash: `hash-${idx}`,
+      status: QUEUE_STATUS.COMPLETED,
+      retryCount: 0,
+      createdAt: 1000 + idx,
+      completedAt: 1000 + idx,
+      lastAttempt: 1000 + idx,
+      retryable: true,
+      error: null,
+      payload: {
+        id: `leetcode-old-${idx}-cpp`,
+        title: `Old ${idx}`,
+        slug: `old-${idx}`,
+        platform: 'LeetCode',
+        language: 'cpp',
+        difficulty: 'Easy',
+        topics: [],
+        url: `https://leetcode.com/problems/old-${idx}/`,
+        solvedAt: 1000 + idx
+      }
+    }));
+    mockStore['syncQueue'] = manyCompleted;
+
+    await QueueService.enqueue({
+      ...problem,
+      id: 'leetcode-fresh-cpp',
+      slug: 'fresh',
+      title: 'Fresh Problem'
+    });
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    const completedAfter = mockStore['syncQueue'].filter(i => i.status === QUEUE_STATUS.COMPLETED);
+    expect(completedAfter.length).toBe(MAX_COMPLETED_QUEUE_ITEMS);
+    expect(completedAfter.some(i => i.id === 'leetcode-fresh-cpp')).toBe(true);
+    expect(completedAfter.every(i => i.payload.code === undefined)).toBe(true);
+  });
+
+  it('should stop retrying RateLimitError after max retry budget is exhausted', async () => {
+    // @ts-ignore
+    SyncService.pushToGitHub.mockRejectedValue(new RateLimitError('Rate limited', 60));
+
+    mockStore['syncQueue'] = [
+      {
+        id: 'leetcode-ratelimit-max-cpp',
+        revision: 'rev-1',
+        status: QUEUE_STATUS.FAILED,
+        retryCount: 4, // Next failure hits attempt 5 (MAX_ITEM_RETRIES)
+        createdAt: Date.now() - 120000,
+        lastAttempt: Date.now() - 120000,
+        retryable: true,
+        error: { reason: 'RATE_LIMIT', message: 'Rate limited' },
+        payload: {
+          id: 'leetcode-ratelimit-max-cpp',
+          title: '1. Two Sum',
+          slug: 'two-sum',
+          platform: 'LeetCode',
+          language: 'cpp',
+          difficulty: 'Easy',
+          topics: [],
+          code: 'int main() {}',
+          url: 'https://leetcode.com/problems/two-sum/',
+          solvedAt: Date.now()
+        }
+      }
+    ];
+
+    await QueueService.processQueue();
+
+    const item = mockStore['syncQueue'][0];
+    expect(item.retryCount).toBe(5);
+    expect(item.retryable).toBe(false);
+    expect(global.chrome.alarms.create).not.toHaveBeenCalled();
+  });
+
+  it('should NOT reset permanent INVALID_PATH errors during generic retryFailedItems or config updates', async () => {
+    // @ts-ignore
+    SyncService.pushToGitHub.mockRejectedValueOnce(new InvalidPathError('Path is invalid'));
+
+    const badPathProblem = {
+      id: 'leetcode-bad-path-cpp',
+      title: '1. Two Sum',
+      slug: 'two-sum',
+      platform: 'LeetCode',
+      language: 'cpp',
+      difficulty: 'Easy',
+      topics: [],
+      code: 'int main() {}',
+      url: 'https://leetcode.com/problems/two-sum/',
+      solvedAt: Date.now()
+    };
+
+    await QueueService.enqueue(badPathProblem);
+    await new Promise(resolve => setTimeout(resolve, 50));
+
+    expect(mockStore['syncQueue'][0].status).toBe(QUEUE_STATUS.FAILED);
+    expect(mockStore['syncQueue'][0].error.reason).toBe('INVALID_PATH');
+    expect(mockStore['syncQueue'][0].retryable).toBe(false);
+
+    // Manual retry should skip INVALID_PATH items
+    const resetCount = await QueueService.retryFailedItems();
+    expect(resetCount).toBe(0);
+    expect(SyncService.pushToGitHub).toHaveBeenCalledTimes(1);
+
+    // Token/repo change should also skip INVALID_PATH items
+    const cfgRes = await QueueService.onGitHubConfigUpdated({ tokenChanged: true, repoChanged: true });
+    expect(cfgRes.resetCount).toBe(0);
+  });
+
+  it('should automatically resume suspended queue and reset config-blocked items when GitHub is configured', async () => {
+    // 1. Start without GitHub configured
+    mockStore['githubToken'] = '';
+    mockStore['githubRepo'] = '';
+    // @ts-ignore
+    SyncService.pushToGitHub.mockResolvedValue(true);
+
+    const problem = {
+      id: 'gfg-queued-early-cpp',
+      title: 'Queued Before Setup',
+      slug: 'queued-before-setup',
+      platform: 'GFG',
+      language: 'cpp',
+      difficulty: 'Easy',
+      topics: [],
+      code: 'int solve() { return 42; }',
+      url: 'https://practice.geeksforgeeks.org/problems/queued-before-setup/1',
+      solvedAt: Date.now()
+    };
+
+    await QueueService.enqueue(problem);
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    expect(SyncService.pushToGitHub).not.toHaveBeenCalled();
+    expect(mockStore['syncQueue'][0].status).toBe(QUEUE_STATUS.PENDING);
+
+    // Also add a REPO_NOT_FOUND item
+    mockStore['syncQueue'].push({
+      id: 'leetcode-missing-repo-cpp',
+      revision: 'rev-repo',
+      status: QUEUE_STATUS.FAILED,
+      retryCount: 1,
+      createdAt: Date.now(),
+      lastAttempt: Date.now(),
+      retryable: false,
+      error: { reason: 'REPO_NOT_FOUND', message: 'Not Found' },
+      payload: {
+        id: 'leetcode-missing-repo-cpp',
+        title: '3. Longest Substring',
+        slug: 'longest-substring',
+        platform: 'LeetCode',
+        language: 'cpp',
+        difficulty: 'Medium',
+        topics: [],
+        code: 'int lengthOfLongestSubstring() { return 0; }',
+        url: 'https://leetcode.com/problems/longest-substring/',
+        solvedAt: Date.now()
+      }
+    });
+
+    // 2. Configure GitHub and notify QueueService
+    mockStore['githubToken'] = 'ghp_validToken123';
+    mockStore['githubRepo'] = 'aprshubh/DSA';
+    mockStore['githubEnabled'] = true;
+
+    const res = await QueueService.onGitHubConfigUpdated({ tokenChanged: true, repoChanged: true });
+    expect(res.resumed).toBe(true);
+    expect(res.resetCount).toBe(1);
+    expect(SyncService.pushToGitHub).toHaveBeenCalledTimes(2);
+    expect(mockStore['syncQueue'].every(i => i.status === QUEUE_STATUS.COMPLETED)).toBe(true);
+  });
+
+  it('should retry ServerError with exponential backoff and track README failure status separately', async () => {
+    // @ts-ignore
+    SyncService.pushToGitHub
+      .mockRejectedValueOnce(new ServerError('Bad Gateway', 502))
+      .mockResolvedValueOnce(true);
+    // @ts-ignore
+    SyncService.updateReadme.mockResolvedValueOnce(false);
+
+    const problem = {
+      id: 'leetcode-502-cpp',
+      title: '1. Two Sum',
+      slug: 'two-sum',
+      platform: 'LeetCode',
+      language: 'cpp',
+      difficulty: 'Easy',
+      topics: [],
+      code: 'int main() {}',
+      url: 'https://leetcode.com/problems/two-sum/',
+      solvedAt: Date.now()
+    };
+
+    await QueueService.enqueue(problem);
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    // First attempt failed with retryable SERVER_ERROR
+    expect(mockStore['syncQueue'][0].status).toBe(QUEUE_STATUS.FAILED);
+    expect(mockStore['syncQueue'][0].error.reason).toBe('SERVER_ERROR');
+    expect(mockStore['syncQueue'][0].retryable).toBe(true);
+
+    // Expire cooldown and re-run: solution succeeds even when README fails, and README status is recorded
+    mockStore['syncQueue'][0].lastAttempt = Date.now() - 10000;
+    await QueueService.processQueue();
+
+    expect(mockStore['syncQueue'][0].status).toBe(QUEUE_STATUS.COMPLETED);
+    expect(mockStore['readmeSyncStatus'].status).toBe('failed');
+    expect(mockStore['readmeSyncStatus'].error.reason).toBe('README_UPDATE_FAILED');
+  });
+
+  it('should reject colliding customPath unless allowOverwrite is explicitly true', async () => {
+    // @ts-ignore
+    SyncService.pushToGitHub.mockResolvedValue(true);
+
+    await QueueService.enqueue({
+      id: 'leetcode-two-sum-cpp',
+      title: '1. Two Sum',
+      slug: 'two-sum',
+      platform: 'LeetCode',
+      language: 'cpp',
+      difficulty: 'Easy',
+      topics: [],
+      code: 'int a() { return 1; }',
+      url: 'https://leetcode.com/problems/two-sum/',
+      solvedAt: Date.now(),
+      customPath: 'Custom/Shared.cpp'
+    });
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    // Different problem trying to use the same customPath without allowOverwrite must fail
+    await expect(
+      QueueService.enqueue({
+        id: 'leetcode-three-sum-cpp',
+        title: '15. 3Sum',
+        slug: '3sum',
+        platform: 'LeetCode',
+        language: 'cpp',
+        difficulty: 'Medium',
+        topics: [],
+        code: 'int b() { return 2; }',
+        url: 'https://leetcode.com/problems/3sum/',
+        solvedAt: Date.now(),
+        customPath: 'Custom/Shared.cpp'
+      })
+    ).rejects.toThrow(/already used by/i);
+
+    // Explicit allowOverwrite: true succeeds
+    await QueueService.enqueue({
+      id: 'leetcode-three-sum-cpp',
+      title: '15. 3Sum',
+      slug: '3sum',
+      platform: 'LeetCode',
+      language: 'cpp',
+      difficulty: 'Medium',
+      topics: [],
+      code: 'int b() { return 2; }',
+      url: 'https://leetcode.com/problems/3sum/',
+      solvedAt: Date.now(),
+      customPath: 'Custom/Shared.cpp',
+      allowOverwrite: true
+    });
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    const item = mockStore['syncQueue'].find(i => i.id === 'leetcode-three-sum-cpp');
+    expect(item.status).toBe(QUEUE_STATUS.COMPLETED);
+    expect(item.payload.customPath).toBe('Custom/Shared.cpp');
+    expect(item.payload.allowOverwrite).toBeUndefined();
+  });
+
+  it('should reclaim expired processing leases automatically during processQueue', async () => {
+    // @ts-ignore
+    SyncService.pushToGitHub.mockResolvedValue(true);
+
+    mockStore['syncQueue'] = [
+      {
+        id: 'leetcode-expired-lease-cpp',
+        revision: 'rev-1',
+        status: QUEUE_STATUS.PROCESSING,
+        claimId: 'claim-stale',
+        claimedAt: Date.now() - 300_000,
+        leaseExpiresAt: Date.now() - 60_000,
+        retryCount: 0,
+        createdAt: Date.now() - 300_000,
+        lastAttempt: Date.now() - 300_000,
+        retryable: true,
+        error: null,
+        payload: {
+          id: 'leetcode-expired-lease-cpp',
+          title: '1. Two Sum',
+          slug: 'two-sum',
+          platform: 'LeetCode',
+          language: 'cpp',
+          difficulty: 'Easy',
+          topics: [],
+          code: 'int main() {}',
+          url: 'https://leetcode.com/problems/two-sum/',
+          solvedAt: Date.now() - 300_000
+        }
+      }
+    ];
+
+    await QueueService.processQueue();
+
+    expect(SyncService.pushToGitHub).toHaveBeenCalledTimes(1);
+    expect(mockStore['syncQueue'][0].status).toBe(QUEUE_STATUS.COMPLETED);
+    expect(mockStore['syncQueue'][0].claimId).toBeUndefined();
+    expect(mockStore['syncQueue'][0].leaseExpiresAt).toBeUndefined();
   });
 });

@@ -1,6 +1,15 @@
 // @ts-check
 
-import { NetworkError, InvalidTokenError, RepoNotFoundError, RateLimitError } from '../utils/errors.js';
+import {
+  NetworkError,
+  InvalidTokenError,
+  InsufficientPermissionsError,
+  SsoRequiredError,
+  RepoNotFoundError,
+  RateLimitError,
+  ServerError,
+  InvalidPathError
+} from '../utils/errors.js';
 import { Logger } from '../utils/Logger.js';
 import {
   sanitizeRepoFilePath,
@@ -71,7 +80,7 @@ export class SyncService {
   /**
    * Pushes a file payload directly to GitHub.
    * Strictly acts as a network caller; formatting/casing is delegated to utilities.
-   * 
+   *
    * @param {Object} payload - Pre-formatted solution payload.
    * @param {string} payload.path - Relative target repository path (e.g. 'LeetCode/Easy/1_TwoSum.py').
    * @param {string} payload.content - Formatted file content string.
@@ -81,7 +90,7 @@ export class SyncService {
    * @param {string} config.githubRepo - target repository 'username/repo'.
    * @param {string} [config.githubBranch] - Optional target branch name (defaults to 'main').
    * @returns {Promise<boolean>} Resolves to true on successful push.
-   * @throws {InvalidTokenError | RepoNotFoundError | RateLimitError | NetworkError | Error}
+   * @throws {InvalidTokenError | RepoNotFoundError | InvalidPathError | RateLimitError | ServerError | NetworkError | Error}
    */
   static async pushToGitHub(payload, config) {
     const { path, content, commitMessage } = payload;
@@ -93,84 +102,103 @@ export class SyncService {
 
     const safePath = sanitizeRepoFilePath(path);
     if (!safePath) {
-      throw new Error(`Invalid repository file path: "${path}"`);
+      throw new InvalidPathError(`Invalid repository file path: "${path}"`);
     }
 
     const encodedPath = encodeRepoFilePath(safePath);
     const authHeader = `token ${githubToken}`;
     const baseUrl = `https://api.github.com/repos/${githubRepo}/contents/${encodedPath}`;
-    
-    // Add branch ref to the GET request if checking existence
     const getUrl = githubBranch ? `${baseUrl}?ref=${encodeURIComponent(githubBranch)}` : baseUrl;
 
     log.debug(`Syncing solution to GitHub path: ${safePath} | Branch: ${githubBranch}`);
 
-    let getRes;
-    try {
-      getRes = await fetch(getUrl, {
-        headers: {
-          'Authorization': authHeader,
-          'Accept': 'application/vnd.github.v3+json'
-        }
-      });
-    } catch (err) {
-      log.warn('GitHub API fetch failed (network offline):', err);
-      throw new NetworkError();
-    }
+    const encodedContent = encodeBase64Utf8(content);
 
-    // Handle initial auth or path issues
-    if (!getRes.ok && getRes.status !== 404) {
-      await this._handleHttpError(getRes);
-    }
-
-    let sha = null;
-    if (getRes.ok) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let getRes;
       try {
-        const getJson = await getRes.json();
-        sha = getJson.sha;
-      } catch (e) {
-        log.warn('Failed to parse GET content JSON:', e);
+        getRes = await fetch(getUrl, {
+          headers: {
+            'Authorization': authHeader,
+            'Accept': 'application/vnd.github.v3+json'
+          }
+        });
+      } catch (err) {
+        log.warn('GitHub API fetch failed (network offline):', err);
+        throw new NetworkError();
       }
-    }
 
-    // Construct the commit request body
-    const body = {
-      message: commitMessage,
-      content: encodeBase64Utf8(content),
-    };
-    if (sha) body.sha = sha;
-    if (githubBranch) body.branch = githubBranch;
+      if (!getRes.ok && getRes.status !== 404) {
+        await this._handleHttpError(getRes);
+      }
 
-    let putRes;
-    try {
-      putRes = await fetch(baseUrl, {
-        method: 'PUT',
-        headers: {
-          'Authorization': authHeader,
-          'Accept': 'application/vnd.github.v3+json',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(body)
-      });
-    } catch (err) {
-      log.warn('GitHub API PUT failed (network offline):', err);
-      throw new NetworkError();
-    }
+      let sha = null;
+      if (getRes.ok) {
+        try {
+          const getJson = await getRes.json();
+          sha = getJson.sha;
+          const remoteBase64 = typeof getJson.content === 'string'
+            ? getJson.content.replace(/\s+/g, '')
+            : '';
+          if (
+            remoteBase64 &&
+            (!getJson.encoding || getJson.encoding === 'base64') &&
+            remoteBase64 === encodedContent
+          ) {
+            log.info(`Remote file ${safePath} already has identical content. Skipping duplicate commit.`);
+            return true;
+          }
+        } catch (e) {
+          log.warn('Failed to parse GET content JSON:', e);
+        }
+      }
 
-    if (!putRes.ok) {
+      const body = {
+        message: commitMessage,
+        content: encodedContent
+      };
+      if (sha) body.sha = sha;
+      if (githubBranch) body.branch = githubBranch;
+
+      let putRes;
+      try {
+        putRes = await fetch(baseUrl, {
+          method: 'PUT',
+          headers: {
+            'Authorization': authHeader,
+            'Accept': 'application/vnd.github.v3+json',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(body)
+        });
+      } catch (err) {
+        log.warn('GitHub API PUT failed (network offline):', err);
+        throw new NetworkError();
+      }
+
+      if (putRes.ok) {
+        log.info(`Pushed solution: ${path} successfully to branch: ${githubBranch}`);
+        return true;
+      }
+
+      // Automatically retry once if a concurrent commit changed the file SHA (409 Conflict)
+      if (putRes.status === 409 && attempt === 0) {
+        log.warn(`SHA conflict (409) pushing ${safePath}; re-fetching latest SHA and retrying once.`);
+        continue;
+      }
+
       await this._handleHttpError(putRes);
     }
 
-    log.info(`Pushed solution: ${path} successfully to branch: ${githubBranch}`);
     return true;
   }
 
   /**
    * Helper to map HTTP status codes to custom Operational Errors.
-   * 
+   *
    * @private
    * @param {Response} response
-   * @throws {InvalidTokenError | RepoNotFoundError | RateLimitError | Error}
+   * @throws {InvalidTokenError | RepoNotFoundError | InvalidPathError | RateLimitError | ServerError | Error}
    */
   static async _handleHttpError(response) {
     const status = response.status;
@@ -205,13 +233,192 @@ export class SyncService {
         throw new RateLimitError(errorMsg, delaySeconds);
       }
 
-      throw new InvalidTokenError(errorMsg);
+      const ssoHeader = response.headers?.get?.('X-GitHub-SSO');
+      if (ssoHeader || /\b(saml|sso)\b/i.test(errorMsg)) {
+        throw new SsoRequiredError(errorMsg);
+      }
+
+      throw new InsufficientPermissionsError(errorMsg);
     }
     if (status === 404) {
       throw new RepoNotFoundError(errorMsg);
     }
+    if (status === 409) {
+      throw new ServerError(errorMsg, 409);
+    }
+    if (status === 422) {
+      if (/\bsha\b/i.test(errorMsg)) {
+        throw new ServerError(errorMsg, 422);
+      }
+      throw new InvalidPathError(errorMsg);
+    }
+    if (status >= 500) {
+      throw new ServerError(errorMsg, status);
+    }
 
     throw new Error(errorMsg);
+  }
+
+  /**
+   * Updates the repository's README.md file with real fetched dashboard statistics,
+   * returning structured status details and retrying once on HTTP 409 SHA conflicts.
+   *
+   * @param {Object} platformStats - Fetched platform stats from dashboard storage.
+   * @param {Object|null} [platformStats.leetcode] - LeetCode solved stats.
+   * @param {Object|null} [platformStats.gfg] - GeeksforGeeks solved stats.
+   * @param {Object} config - Config settings.
+   * @param {string} config.githubToken - GitHub Personal Access Token.
+   * @param {string} config.githubRepo - target repository 'username/repo'.
+   * @param {string} [config.githubBranch] - Optional target branch name (defaults to 'main').
+   * @returns {Promise<{ success: boolean, skipped?: boolean, status?: number, reason?: string, message?: string, retryable?: boolean }>}
+   */
+  static async updateReadmeWithDetails(platformStats, config) {
+    const { githubToken, githubRepo, githubBranch = 'main' } = config || {};
+    if (!githubToken || !githubRepo) {
+      return { success: false, skipped: true, reason: 'MISSING_CONFIG', message: 'GitHub credentials missing.', retryable: false };
+    }
+    if (!isValidRepoPath(githubRepo)) {
+      log.warn(`Skipping README update: invalid repository format "${githubRepo}"`);
+      return { success: false, reason: 'INVALID_REPO', message: `Invalid repository format "${githubRepo}"`, retryable: false };
+    }
+
+    const portfolioMarkdown = this._generatePortfolioMarkdown(platformStats);
+    if (!portfolioMarkdown) {
+      log.debug('Skipping README update: no fetched platform stats available.');
+      return { success: false, skipped: true, reason: 'NO_STATS', message: 'No platform stats available.', retryable: false };
+    }
+
+    const authHeader = `token ${githubToken}`;
+    const baseUrl = `https://api.github.com/repos/${githubRepo}/contents/README.md`;
+    const getUrl = githubBranch ? `${baseUrl}?ref=${encodeURIComponent(githubBranch)}` : baseUrl;
+
+    const startMarker = '<!-- COMMITDSA_START -->';
+    const endMarker = '<!-- COMMITDSA_END -->';
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      log.debug(`Fetching README.md from repo to update stats (attempt ${attempt + 1})...`);
+
+      let existingContent = '';
+      let sha = null;
+
+      try {
+        const getRes = await fetch(getUrl, {
+          headers: {
+            'Authorization': authHeader,
+            'Accept': 'application/vnd.github.v3+json'
+          }
+        });
+
+        if (getRes.ok) {
+          const getJson = await getRes.json();
+          if (getJson.encoding === 'none' || typeof getJson.content !== 'string') {
+            log.warn('README.md is too large or has unsupported encoding; skipping stats update to avoid data loss.');
+            return {
+              success: false,
+              status: 200,
+              reason: 'UNSUPPORTED_README',
+              message: 'README.md exceeds size limit or uses unsupported encoding.',
+              retryable: false
+            };
+          }
+          sha = getJson.sha;
+          existingContent = decodeBase64Utf8(getJson.content);
+        } else if (getRes.status !== 404) {
+          log.warn(`Failed to fetch README.md (Status: ${getRes.status})`);
+          const retryable = getRes.status === 429 || getRes.status >= 500;
+          return {
+            success: false,
+            status: getRes.status,
+            reason: `HTTP_${getRes.status}`,
+            message: `Failed to fetch README.md (HTTP ${getRes.status})`,
+            retryable
+          };
+        }
+      } catch (err) {
+        log.warn('Failed to fetch README.md due to network/CORS error:', err);
+        return {
+          success: false,
+          reason: 'NETWORK_ERROR',
+          message: err?.message || 'Network error while fetching README.md',
+          retryable: true
+        };
+      }
+
+      let updatedContent = '';
+      const startIndex = existingContent.indexOf(startMarker);
+      const endMarkerIndex = existingContent.indexOf(endMarker);
+      if (startIndex !== -1 && endMarkerIndex !== -1 && endMarkerIndex > startIndex) {
+        const endIndex = endMarkerIndex + endMarker.length;
+        updatedContent =
+          existingContent.substring(0, startIndex) +
+          portfolioMarkdown +
+          existingContent.substring(endIndex);
+      } else if (existingContent.trim()) {
+        updatedContent = existingContent.trim() + '\n\n' + portfolioMarkdown + '\n';
+      } else {
+        updatedContent = portfolioMarkdown + '\n';
+      }
+
+      if (sha && updatedContent === existingContent) {
+        log.debug('README.md stats are already up to date. Skipping redundant commit.');
+        return { success: true, status: 200, unchanged: true };
+      }
+
+      const body = {
+        message: 'docs: update DSA stats README [skip ci]',
+        content: encodeBase64Utf8(updatedContent)
+      };
+      if (sha) body.sha = sha;
+      if (githubBranch) body.branch = githubBranch;
+
+      try {
+        const putRes = await fetch(baseUrl, {
+          method: 'PUT',
+          headers: {
+            'Authorization': authHeader,
+            'Accept': 'application/vnd.github.v3+json',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(body)
+        });
+
+        if (putRes.ok) {
+          log.info('README.md stats updated successfully.');
+          return { success: true, status: putRes.status };
+        }
+
+        if (putRes.status === 409 && attempt === 0) {
+          log.warn('README.md update hit 409 Conflict; re-fetching latest SHA and retrying once.');
+          continue;
+        }
+
+        log.warn(`Failed to commit README.md update (Status: ${putRes.status})`);
+        const retryable = putRes.status === 409 || putRes.status === 429 || putRes.status >= 500;
+        return {
+          success: false,
+          status: putRes.status,
+          reason: putRes.status === 409 ? 'CONFLICT' : `HTTP_${putRes.status}`,
+          message: `Failed to commit README.md update (HTTP ${putRes.status})`,
+          retryable
+        };
+      } catch (err) {
+        log.warn('Failed to commit README.md update due to network/CORS error:', err);
+        return {
+          success: false,
+          reason: 'NETWORK_ERROR',
+          message: err?.message || 'Network error while updating README.md',
+          retryable: true
+        };
+      }
+    }
+
+    return {
+      success: false,
+      status: 409,
+      reason: 'CONFLICT',
+      message: 'README.md update conflicted repeatedly.',
+      retryable: true
+    };
   }
 
   /**
@@ -227,108 +434,8 @@ export class SyncService {
    * @returns {Promise<boolean>}
    */
   static async updateReadme(platformStats, config) {
-    const { githubToken, githubRepo, githubBranch = 'main' } = config;
-    if (!githubToken || !githubRepo) return false;
-    if (!isValidRepoPath(githubRepo)) {
-      log.warn(`Skipping README update: invalid repository format "${githubRepo}"`);
-      return false;
-    }
-
-    const portfolioMarkdown = this._generatePortfolioMarkdown(platformStats);
-    if (!portfolioMarkdown) {
-      log.debug('Skipping README update: no fetched platform stats available.');
-      return false;
-    }
-
-    const authHeader = `token ${githubToken}`;
-    const baseUrl = `https://api.github.com/repos/${githubRepo}/contents/README.md`;
-    const getUrl = githubBranch ? `${baseUrl}?ref=${encodeURIComponent(githubBranch)}` : baseUrl;
-
-    log.debug(`Fetching README.md from repo to update stats...`);
-
-    let getRes;
-    let existingContent = '';
-    let sha = null;
-
-    try {
-      getRes = await fetch(getUrl, {
-        headers: {
-          'Authorization': authHeader,
-          'Accept': 'application/vnd.github.v3+json'
-        }
-      });
-
-      if (getRes.ok) {
-        const getJson = await getRes.json();
-        if (getJson.encoding === 'none' || typeof getJson.content !== 'string') {
-          log.warn('README.md is too large or has unsupported encoding; skipping stats update to avoid data loss.');
-          return false;
-        }
-        sha = getJson.sha;
-        // Decode base64 to string safely
-        existingContent = decodeBase64Utf8(getJson.content);
-      } else if (getRes.status !== 404) {
-        // Log error and proceed, don't throw to avoid breaking main sync flow
-        log.warn(`Failed to fetch README.md (Status: ${getRes.status})`);
-        return false;
-      }
-    } catch (err) {
-      log.warn('Failed to fetch README.md due to network/CORS error:', err);
-      return false;
-    }
-
-    const startMarker = '<!-- COMMITDSA_START -->';
-    const endMarker = '<!-- COMMITDSA_END -->';
-
-    let updatedContent = '';
-    const startIndex = existingContent.indexOf(startMarker);
-    const endMarkerIndex = existingContent.indexOf(endMarker);
-    if (startIndex !== -1 && endMarkerIndex !== -1 && endMarkerIndex > startIndex) {
-      // Replace existing content between markers
-      const endIndex = endMarkerIndex + endMarker.length;
-
-      updatedContent = existingContent.substring(0, startIndex) +
-                       portfolioMarkdown +
-                       existingContent.substring(endIndex);
-    } else {
-      // Append or create new README
-      if (existingContent.trim()) {
-        updatedContent = existingContent.trim() + '\n\n' + portfolioMarkdown + '\n';
-      } else {
-        updatedContent = portfolioMarkdown + '\n';
-      }
-    }
-
-    // Push the updated README.md back to GitHub
-    const body = {
-      message: 'docs: update DSA stats README [skip ci]',
-      content: encodeBase64Utf8(updatedContent),
-    };
-    if (sha) body.sha = sha;
-    if (githubBranch) body.branch = githubBranch;
-
-    try {
-      const putRes = await fetch(baseUrl, {
-        method: 'PUT',
-        headers: {
-          'Authorization': authHeader,
-          'Accept': 'application/vnd.github.v3+json',
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(body)
-      });
-
-      if (!putRes.ok) {
-        log.warn(`Failed to commit README.md update (Status: ${putRes.status})`);
-        return false;
-      }
-
-      log.info('README.md stats updated successfully.');
-      return true;
-    } catch (err) {
-      log.warn('Failed to commit README.md update due to network/CORS error:', err);
-      return false;
-    }
+    const result = await this.updateReadmeWithDetails(platformStats, config);
+    return result.success;
   }
 
   /**
